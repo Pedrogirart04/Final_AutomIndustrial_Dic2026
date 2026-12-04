@@ -39,26 +39,50 @@ class Robot:
         return False
 
     # -------------------------------------------------------------- bajo nivel
-    def _cmd(self, nombre, *args):
+    def _cmd(self, nombre, *args, silencioso=False):
         """Ejecuta un comando de DobotTCP revisando el código de error (como check() del profe)."""
         if self.dry:
             print(f"[DRY]   {nombre}{args}")
             return "0"
         err, rsp, _ = getattr(self.r, nombre)(*args)
-        print(f"[ROBOT] {nombre}{args} err={err} rsp={rsp}")
+        if not silencioso:
+            print(f"[ROBOT] {nombre}{args} err={err} rsp={rsp}")
         if str(err).strip() != "0":
             raise RobotError(f"{nombre}{args} devolvió err={err} rsp={rsp}")
         return rsp
 
-    def _esperar(self):
-        """Espera a que termine el movimiento (los comandos se encolan)."""
+    def _leer(self, nombre):
+        """GetPose / GetAngle -> lista de floats (sin imprimir, se usa en la espera)."""
+        rsp = self._cmd(nombre, silencioso=True)
+        m = re.search(r"\{([^}]*)\}", rsp)
+        if not m:
+            raise RobotError(f"No pude interpretar {nombre}: {rsp}")
+        return [float(v) for v in m.group(1).split(",")]
+
+    def _esperar(self, xyz=None, joints=None):
+        """
+        DobotTCP no tiene Sync(): los movimientos se encolan y el comando vuelve enseguida.
+        Esperamos leyendo la pose (xyz) o los ángulos (joints) hasta llegar al destino y quedar quietos.
+        """
         if self.dry:
             return
-        sync = getattr(self.r, "Sync", None)
-        if sync:
-            sync()
-        else:
-            time.sleep(cfg.ESPERA_MOV_S)
+        if xyz is None and joints is None:
+            time.sleep(3.0)
+            return
+        t0, ok_seguidos = time.time(), 0
+        while time.time() - t0 < cfg.TIMEOUT_MOV_S:
+            time.sleep(0.15)
+            if xyz is not None:
+                p = self._leer("GetPose")
+                err = max(abs(p[i] - xyz[i]) for i in range(3)) - cfg.TOL_POS_MM
+            else:
+                a = self._leer("GetAngle")
+                err = max(abs(a[i] - joints[i]) for i in range(6)) - cfg.TOL_ANG_DEG
+            ok_seguidos = ok_seguidos + 1 if err <= 0 else 0
+            if ok_seguidos >= 2:
+                return
+        raise RobotError(f"El movimiento no terminó en {cfg.TIMEOUT_MOV_S:.0f} s "
+                         f"(destino {xyz or joints}). ¿Alarma, colisión o punto inalcanzable?")
 
     def conectar(self, habilitar=True):
         if self.dry:
@@ -134,13 +158,13 @@ class Robot:
     def mov_l(self, x, y, z, rz=None):
         rz = self.rz if rz is None else rz
         self._cmd("MovL", self._pose_str(x, y, z, rz))
-        self._esperar()
+        self._esperar(xyz=(x, y, z))
         self.pose, self.rz, self.en_reposo = (x, y, z), rz, False
 
     def mov_j(self, x, y, z, rz=None):
         rz = self.rz if rz is None else rz
         self._cmd("MovJ", self._pose_str(x, y, z, rz))
-        self._esperar()
+        self._esperar(xyz=(x, y, z))
         self.pose, self.rz, self.en_reposo = (x, y, z), rz, False
 
     def ir_a_reposo(self):
@@ -151,7 +175,7 @@ class Robot:
         if p is not None and p[2] < cfg.Z_SEGURA - 0.5:
             self.mov_l(p[0], p[1], cfg.Z_SEGURA)
         self._cmd("MovJ", "joint={%s}" % ",".join(f"{a:.1f}" for a in cfg.REPOSO_JOINTS))
-        self._esperar()
+        self._esperar(joints=cfg.REPOSO_JOINTS)
         self.pose, self.en_reposo = None, True   # la pose real se lee del robot cuando haga falta
 
     def _transito(self, x, y, rz):

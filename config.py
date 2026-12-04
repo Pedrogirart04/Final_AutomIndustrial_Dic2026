@@ -20,10 +20,12 @@ ROBOT_IP = "192.168.5.1"    # del ejemplo del profe; confirmar con ping
 PORT = 29999
 SPEED_FACTOR = 20           # velocidad normal (empezar bajo, subir de a poco)
 SPEED_FINO = 10             # velocidad en el descenso final al bloque
-ESPERA_MOV_S = 3.0          # solo se usa si DobotTCP no tiene Sync()
+TIMEOUT_MOV_S = 30.0        # tiempo máximo esperando que termine un movimiento
+TOL_POS_MM = 1.5            # tolerancia para dar por llegado a un punto (mm)
+TOL_ANG_DEG = 1.0           # tolerancia para dar por llegado a una pose en ángulos (grados)
 
 # ------------------------------------------------------------------ Ventosa
-DO_TIPO = "DO"              # "DO" (base) o "ToolDO" (End IO). Ver: python robot.py --api   [MEDIR]
+DO_TIPO = "DO"              # "DO" (base), "ToolDO" (End IO) o "SetSucker": probar cuál acciona   [MEDIR]
 DO_VENTOSA = 1              # número de salida digital de la ventosa                         [MEDIR]
 DI_TIPO = "DI"              # "DI" o "ToolDI"
 DI_VACIO = None             # entrada del sensor de vacío/presión. None = sin sensor         [MEDIR]
