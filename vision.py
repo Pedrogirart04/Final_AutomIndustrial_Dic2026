@@ -1,10 +1,10 @@
 """
-Visión: foto -> pose de la cámara (solvePnP con marcadores ArUco) -> bloques en mm.
+Visión con cámara FIJA: foto -> bloques en mm del sistema del robot, usando una homografía
+píxel -> (x, y) robot calculada una sola vez (calibrar_homografia.py).
 
-Flujo: procesar(img) devuelve (pose, T, bloques).
-  - pose:    cámara respecto de la mesa (se recalcula en CADA foto)
-  - T:       transformación mesa -> robot (ajuste 2D con REF_MESA / REF_ROBOT)
-  - bloques: lista de dicts con posición en mesa (x, y) y en robot (x_r, y_r), ángulo, nivel, etc.
+La homografía se calibra con bloques puestos sobre la alfombra, así que ya incluye el efecto de
+la altura de la cara superior (paralaje). Por eso solo vale para bloques apoyados sobre la mesa.
+Si el soporte de la cámara se mueve o cambia la resolución, hay que recalibrar.
 """
 import math
 import os
@@ -19,106 +19,97 @@ class VisionError(Exception):
     pass
 
 
-# ------------------------------------------------------------------ Calibración de cámara
-def cargar_calibracion(shape):
-    """Devuelve (K, dist, origen). Usa camara.npz si existe; si no, una cámara aproximada."""
-    h, w = shape[:2]
-    if os.path.exists(cfg.CALIB_ARCHIVO):
-        d = np.load(cfg.CALIB_ARCHIVO)
-        K, dist = d["K"].astype(float).copy(), d["dist"].astype(float)
-        cw, ch = (int(v) for v in d["size"])
-        if (cw, ch) != (w, h):
-            if abs(cw / ch - w / h) > 0.01:
-                raise VisionError(f"La foto es {w}x{h} y la calibración {cw}x{ch}: distinta relación "
-                                  "de aspecto. Sacar las fotos con la misma configuración.")
-            s = w / cw
-            K[0] *= s
-            K[1] *= s
-        return K, dist, "calibrada"
-    f = cfg.FOCAL_FALLBACK_REL * max(w, h)
-    K = np.array([[f, 0, w / 2], [0, f, h / 2], [0, 0, 1]], float)
-    return K, np.zeros(5), "APROXIMADA (sin camara.npz: menos precisión)"
+# ------------------------------------------------------------------ Homografía
+def calcular_homografia(pares):
+    """
+    pares: lista de ((u, v), (x, y)) con el centro de la mancha del bloque en píxeles y la posición
+    del centro del bloque en mm del robot. Devuelve (H, residuos_ajuste, residuos_leave_one_out) en mm.
+    """
+    if len(pares) < 4:
+        raise VisionError("Se necesitan al menos 4 puntos de calibración (ideal 6 o más).")
+    src = np.array([p[0] for p in pares], np.float64)
+    dst = np.array([p[1] for p in pares], np.float64)
+
+    def ajustar(s, d):
+        H, _ = cv2.findHomography(s, d, 0)
+        if H is None:
+            raise VisionError("No se pudo calcular la homografía (¿puntos alineados?).")
+        return H
+
+    def aplicar(H, s):
+        return cv2.perspectiveTransform(s.reshape(-1, 1, 2), H).reshape(-1, 2)
+
+    H = ajustar(src, dst)
+    res = np.linalg.norm(aplicar(H, src) - dst, axis=1)
+    loo = None
+    if len(pares) >= 5:     # con 4 puntos el ajuste es exacto y no dice nada: se valida dejando uno afuera
+        loo = []
+        for i in range(len(pares)):
+            m = np.arange(len(pares)) != i
+            Hi = ajustar(src[m], dst[m])
+            loo.append(float(np.linalg.norm(aplicar(Hi, src[i:i + 1])[0] - dst[i])))
+    return H, res, loo
 
 
-# ------------------------------------------------------------------ Marcadores y pose
-def detectar_marcadores(img):
-    """Devuelve {id: esquinas 4x2 (TL, TR, BR, BL)} solo de IDs presentes en REF_MESA."""
-    d = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, cfg.ARUCO_DICT))
-    det = cv2.aruco.ArucoDetector(d, cv2.aruco.DetectorParameters())
-    corners, ids, _ = det.detectMarkers(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY))
-    if ids is None:
-        return {}
-    return {int(i): c.reshape(4, 2) for i, c in zip(ids.flatten(), corners) if int(i) in cfg.REF_MESA}
+def guardar_homografia(H, size, residuo_max, n):
+    np.savez(cfg.HOMOGRAFIA_ARCHIVO, H=H, size=np.array(size), residuo_max=residuo_max, n=n)
 
 
-def estimar_pose(img, K, dist):
-    marc = detectar_marcadores(img)
-    if len(marc) < cfg.MIN_MARCADORES:
-        raise VisionError(f"Solo veo {len(marc)} marcadores (IDs {sorted(marc)}); "
-                          f"se necesitan {cfg.MIN_MARCADORES}.")
-    h = cfg.ARUCO_LADO_MM / 2
-    obj, im = [], []
-    for i, c in marc.items():
-        cx, cy = cfg.REF_MESA[i]
-        obj += [(cx - h, cy + h, 0), (cx + h, cy + h, 0), (cx + h, cy - h, 0), (cx - h, cy - h, 0)]
-        im += c.tolist()
-    obj, im = np.array(obj, np.float64), np.array(im, np.float64)
-    ok, rvec, tvec = cv2.solvePnP(obj, im, K, dist, flags=cv2.SOLVEPNP_IPPE)
-    if not ok:
-        raise VisionError("solvePnP no convergió.")
-    rvec, tvec = cv2.solvePnPRefineLM(obj, im, K, dist, rvec, tvec)
-    proj, _ = cv2.projectPoints(obj, rvec, tvec, K, dist)
-    err = float(np.sqrt(np.mean(np.sum((proj.reshape(-1, 2) - im) ** 2, axis=1))))
-    if err > cfg.ERROR_REPROY_MAX_PX:
-        raise VisionError(f"Error de reproyección {err:.1f} px > {cfg.ERROR_REPROY_MAX_PX}. "
-                          "Revisar REF_MESA, ARUCO_LADO_MM, orientación de los marcadores o la calibración.")
-    return dict(rvec=rvec, tvec=tvec, K=K, dist=dist, err=err, ids=sorted(marc), marcadores=marc)
+def cargar_homografia(shape, archivo=None):
+    archivo = archivo or cfg.HOMOGRAFIA_ARCHIVO
+    if not os.path.exists(archivo):
+        raise VisionError(f"No existe {archivo}. Hay que correr calibrar_homografia.py primero.")
+    d = np.load(archivo)
+    w, h = (int(v) for v in d["size"])
+    if (w, h) != (shape[1], shape[0]):
+        raise VisionError(f"La foto es {shape[1]}x{shape[0]} y la calibración {w}x{h}. "
+                          "Usar la misma resolución (cfg.RESOLUCION) o recalibrar.")
+    return dict(H=d["H"].astype(np.float64), residuo_max=float(d["residuo_max"]), n=int(d["n"]))
 
 
-def pixel_a_plano(px, pose, z=0.0):
-    """Pixel (u, v) -> (x, y) en mm de la mesa, intersectando el rayo con el plano a altura z."""
-    R, _ = cv2.Rodrigues(pose["rvec"])
-    t = pose["tvec"].reshape(3)
-    xn = cv2.undistortPoints(np.array([[px]], np.float64), pose["K"], pose["dist"]).reshape(2)
-    d = R.T @ np.array([xn[0], xn[1], 1.0])
-    C = -R.T @ t
-    if abs(d[2]) < 1e-9:
-        raise VisionError("Rayo paralelo al plano.")
-    s = (z - C[2]) / d[2]
-    if s <= 0:
-        raise VisionError("El rayo no corta el plano delante de la cámara.")
-    P = C + s * d
-    return float(P[0]), float(P[1])
+def px_a_robot(H, pts):
+    """Puntos (u, v) en píxeles -> array Nx2 de (x, y) en mm del robot."""
+    p = np.array(pts, np.float64).reshape(-1, 1, 2)
+    return cv2.perspectiveTransform(p, H).reshape(-1, 2)
 
 
-# ------------------------------------------------------------------ Transformación mesa -> robot
-class TMesaRobot:
-    """Rotación + traslación 2D (mínimos cuadrados) entre REF_MESA y REF_ROBOT."""
+# ------------------------------------------------------------------ Segmentación
+def _roi_mask(shape):
+    m = np.zeros(shape[:2], np.uint8)
+    cv2.fillPoly(m, [np.array(cfg.ROI_PX, np.int32)], 255)
+    return m
 
-    def __init__(self):
-        ids = sorted(set(cfg.REF_MESA) & set(cfg.REF_ROBOT))
-        A = np.array([cfg.REF_MESA[i] for i in ids], float)
-        B = np.array([cfg.REF_ROBOT[i][:2] for i in ids], float)
-        ca, cb = A.mean(0), B.mean(0)
-        a, b = A - ca, B - cb
-        th = math.atan2((a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]).sum(), (a * b).sum())
-        c, s = math.cos(th), math.sin(th)
-        self.R = np.array([[c, -s], [s, c]])
-        self.t = cb - self.R @ ca
-        self.theta_deg = math.degrees(th)
-        res = B - (A @ self.R.T + self.t)
-        self.residuo = float(np.sqrt((res ** 2).sum(1).mean()))
-        if self.residuo > cfg.RESIDUO_TRANSF_MAX_MM:
-            raise VisionError(f"Las referencias mesa/robot no cierran (residuo {self.residuo:.1f} mm). "
-                              "Probable medida mal tomada o ejes de la mesa espejados.")
 
-    def mesa_a_robot(self, x, y):
-        p = self.R @ np.array([x, y]) + self.t
-        return float(p[0]), float(p[1])
+def mascara_bloques(img):
+    """Todo lo que NO es alfombra dentro de la zona de trabajo (sin las líneas finas de la cuadrícula)."""
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    alfombra = cv2.inRange(hsv, np.array(cfg.ALFOMBRA_HSV[0], np.uint8), np.array(cfg.ALFOMBRA_HSV[1], np.uint8))
+    m = cv2.bitwise_and(cv2.bitwise_not(alfombra), _roi_mask(img.shape))
+    ap = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (cfg.APERTURA_PX, cfg.APERTURA_PX))
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, ap)
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    return m
 
-    def robot_a_mesa(self, x, y):
-        p = self.R.T @ (np.array([x, y]) - self.t)
-        return float(p[0]), float(p[1])
+
+def _manchas(img):
+    """Contornos (con área suficiente) de la máscara. Cada uno: (contorno, centroide_px)."""
+    cnts, _ = cv2.findContours(mascara_bloques(img), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    out = []
+    for c in cnts:
+        if cv2.contourArea(c) < cfg.MIN_AREA_PX:
+            continue
+        M = cv2.moments(c)
+        out.append((c, (M["m10"] / M["m00"], M["m01"] / M["m00"])))
+    return out
+
+
+def centro_unico(img):
+    """Para calibrar: la foto debe tener UN solo bloque. Devuelve su centroide en píxeles (el mismo que se usa luego)."""
+    m = _manchas(img)
+    if len(m) != 1:
+        raise VisionError(f"Veo {len(m)} manchas en la zona de trabajo y necesito exactamente 1 bloque. "
+                          "Revisar que no haya otros objetos ni manos, y el rango de color.")
+    return m[0][1]
 
 
 # ------------------------------------------------------------------ Bloques
@@ -126,101 +117,68 @@ def _reducir_angulo(a, cuadrado):
     return (a + 45) % 90 - 45 if cuadrado else (a + 90) % 180 - 90
 
 
-def _mascara(img, marcadores):
-    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-    m = np.zeros(img.shape[:2], np.uint8)
-    for lo, hi in cfg.HSV_RANGOS:
-        m |= cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8))
-    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, k)
-    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, k)
-    # los marcadores no son bloques
-    mk = np.zeros_like(m)
-    for c in marcadores.values():
-        cv2.fillConvexPoly(mk, c.astype(np.int32), 255)
-    mk = cv2.dilate(mk, np.ones((25, 25), np.uint8))
-    m[mk > 0] = 0
-    return m
-
-
-def detectar_bloques(img, pose, T):
-    H, W = img.shape[:2]
+def detectar_bloques(img, H):
     L, A = cfg.BLOQUE_L, cfg.BLOQUE_A
     cuadrado = abs(L - A) < 2.0
-    pila_mesa = T.robot_a_mesa(*cfg.PILA_XY)
-    cnts, _ = cv2.findContours(_mascara(img, pose["marcadores"]), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    roi_int = cv2.erode(_roi_mask(img.shape), np.ones((5, 5), np.uint8))
     bloques = []
-    for cnt in cnts:
-        area = cv2.contourArea(cnt)
-        if area < cfg.MIN_AREA_PX:
-            continue
-        x0, y0, w0, h0 = cv2.boundingRect(cnt)
-        peri = cv2.arcLength(cnt, True)
-        ap = cv2.approxPolyDP(cnt, 0.04 * peri, True)
+    for cnt, (cu, cv_) in _manchas(img):
         rect = cv2.minAreaRect(cnt)
-        pts = ap.reshape(-1, 2).astype(float) if len(ap) == 4 else cv2.boxPoints(rect).astype(float)
+        box = cv2.boxPoints(rect)                           # 4x2 en píxeles
+        area = cv2.contourArea(cnt)
         solidez = area / max(rect[1][0] * rect[1][1], 1.0)
 
-        # probar los niveles posibles (altura de la cara superior) y quedarse con el que mejor da
-        mejor = None
-        for k in range(1, cfg.NIVEL_MAX_INICIAL + 1):
-            P = np.array([pixel_a_plano(p, pose, k * cfg.BLOQUE_H) for p in pts])
-            l1, l2 = np.linalg.norm(P[1] - P[0]), np.linalg.norm(P[2] - P[1])
-            lo, hi = sorted((l1, l2))
-            err = max(abs(lo - min(L, A)), abs(hi - max(L, A)))
-            if mejor is None or err < mejor[0]:
-                mejor = (err, k, P, l1, l2)
-        err, k, P, l1, l2 = mejor
+        boxr = px_a_robot(H, box)
+        l1, l2 = np.linalg.norm(boxr[1] - boxr[0]), np.linalg.norm(boxr[2] - boxr[1])
+        lo, hi = sorted((l1, l2))
+        err = max(abs(lo - min(L, A)), abs(hi - max(L, A)))
+        # ángulo en el sistema del robot: dirección del lado largo (o cualquiera si es cuadrado)
+        v = (boxr[1] - boxr[0]) if (cuadrado or l1 >= l2) else (boxr[2] - boxr[1])
+        ang = _reducir_angulo(math.degrees(math.atan2(v[1], v[0])), cuadrado)
+        xr, yr = px_a_robot(H, [(cu, cv_)])[0]
 
+        blob = np.zeros(img.shape[:2], np.uint8)
+        cv2.drawContours(blob, [cnt], -1, 255, -1)
         motivo = ""
-        if x0 <= 1 or y0 <= 1 or x0 + w0 >= W - 1 or y0 + h0 >= H - 1:
-            motivo = "toca el borde de la imagen"
+        if (blob > 0)[roi_int == 0].any():
+            motivo = "toca el borde de la zona de trabajo (puede estar cortado)"
         elif err > cfg.TOL_DIM_MM:
             motivo = (f"mide {l1:.0f}x{l2:.0f} mm (esperado {L:.0f}x{A:.0f}): posible bloque apilado, "
-                      "inclinado o varios pegados")
+                      "inclinado, pegado a otro u objeto ajeno")
         elif solidez < cfg.SOLIDEZ_MIN:
             motivo = f"forma irregular (solidez {solidez:.2f})"
 
-        cx, cy = P.mean(0)
-        borde = P[1] - P[0] if (cuadrado or l1 >= l2) else P[2] - P[1]
-        ang = _reducir_angulo(math.degrees(math.atan2(borde[1], borde[0])), cuadrado)
-        xr, yr = T.mesa_a_robot(cx, cy)
-        ang_r = _reducir_angulo(ang + T.theta_deg, cuadrado)
-        M = cv2.moments(cnt)
         bloques.append(dict(
-            x=float(cx), y=float(cy), ang=float(ang), x_r=xr, y_r=yr, ang_r=float(ang_r),
-            nivel=k, z_top=k * cfg.BLOQUE_H, confiable=(motivo == ""), motivo=motivo,
-            en_pila=math.hypot(cx - pila_mesa[0], cy - pila_mesa[1]) < cfg.PILA_RADIO,
-            px=(int(M["m10"] / max(M["m00"], 1)), int(M["m01"] / max(M["m00"], 1))),
-            pts_px=pts))
+            x_r=float(xr), y_r=float(yr), ang_r=float(ang), nivel=1, z_top=cfg.BLOQUE_H,
+            confiable=(motivo == ""), motivo=motivo,
+            en_pila=math.hypot(xr - cfg.PILA_XY[0], yr - cfg.PILA_XY[1]) < cfg.PILA_RADIO,
+            px=(int(cu), int(cv_)), cnt=cnt, tam_mm=(float(l1), float(l2))))
     return bloques
 
 
 def candidatos(bloques):
-    """Bloques que se pueden pickear: confiables y fuera de la pila. Más altos primero, luego más cercanos."""
+    """Bloques que se pueden pickear: confiables y fuera de la pila. Los más cercanos a la base primero."""
     c = [b for b in bloques if b["confiable"] and not b["en_pila"]]
-    return sorted(c, key=lambda b: (-b["nivel"], math.hypot(b["x_r"], b["y_r"])))
+    return sorted(c, key=lambda b: math.hypot(b["x_r"], b["y_r"]))
 
 
-def procesar(img):
-    K, dist, origen = cargar_calibracion(img.shape)
-    pose = estimar_pose(img, K, dist)
-    T = TMesaRobot()
-    bloques = detectar_bloques(img, pose, T)
-    pose["calibracion"] = origen
-    return pose, T, bloques
+def procesar(img, archivo_homografia=None):
+    info = cargar_homografia(img.shape, archivo_homografia)
+    if info["residuo_max"] > cfg.RESIDUO_HOMOGRAFIA_MAX_MM:
+        print(f"[AVISO] La calibración guardada tiene error máx. {info['residuo_max']:.1f} mm "
+              f"(> {cfg.RESIDUO_HOMOGRAFIA_MAX_MM}). Conviene recalibrar.")
+    return info, detectar_bloques(img, info["H"])
 
 
-def anotar(img, pose, bloques, ruta):
+def anotar(img, bloques, ruta):
     out = img.copy()
-    for i, c in pose["marcadores"].items():
-        cv2.polylines(out, [c.astype(np.int32)], True, (0, 255, 0), 3)
-        cv2.putText(out, f"ID{i}", tuple(c[0].astype(int)), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 255, 0), 3)
+    cv2.polylines(out, [np.array(cfg.ROI_PX, np.int32)], True, (255, 200, 0), 2)
     for n, b in enumerate(bloques):
         col = (0, 200, 255) if b["en_pila"] else ((0, 255, 0) if b["confiable"] else (0, 0, 255))
-        cv2.polylines(out, [b["pts_px"].astype(np.int32)], True, col, 3)
-        txt = f"{n}: ({b['x_r']:.0f},{b['y_r']:.0f}) {b['ang_r']:.0f}deg n{b['nivel']}"
+        cv2.drawContours(out, [b["cnt"]], -1, col, 3)
+        cv2.circle(out, b["px"], 6, col, -1)
+        txt = f"{n}: ({b['x_r']:.0f},{b['y_r']:.0f}) {b['ang_r']:.0f}deg"
         if b["en_pila"]:
             txt += " PILA"
-        cv2.putText(out, txt, (b["px"][0] - 60, b["px"][1]), cv2.FONT_HERSHEY_SIMPLEX, 0.9, col, 2)
+        cv2.putText(out, txt, (b["px"][0] - 70, b["px"][1] - 14), cv2.FONT_HERSHEY_SIMPLEX, 0.8, col, 2)
     cv2.imwrite(ruta, out)

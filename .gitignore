@@ -1,4 +1,5 @@
 salidas/
-calib/
-camara.npz
 __pycache__/
+foto_*.jpg
+foto_sim*.jpg
+homografia_sim.npz

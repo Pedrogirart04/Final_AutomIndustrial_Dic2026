@@ -1,12 +1,18 @@
 """
-Genera una foto sintética de la mesa (4 marcadores + 3 bloques) con una cámara virtual inclinada,
-usando los valores de config.py. Sirve para probar visión y main.py SIN robot ni fotos reales.
-Importante: la foto usa la cámara APROXIMADA; si ya existe camara.npz, borrarlo/renombrarlo para esta prueba.
+Prueba de TODO el flujo (calibración + detección + main) sin robot ni cámara.
 
-  python simular_escena.py                      # crea foto_sim.jpg y compara contra la verdad
-  python main.py --foto foto_sim.jpg            # corrida completa en DRY_RUN
+  python simular_escena.py [foto_alfombra_vacia.jpg]
+
+Si se pasa una foto real de la alfombra vacía, se dibujan bloques sobre ella (prueba más realista).
+Si no, se dibuja una alfombra sintética. Pasos:
+  1) Simula 6 fotos de calibración (un bloque por foto, posición robot conocida), calcula la homografía
+     con el MISMO código que calibrar_homografia.py y la guarda en homografia_sim.npz.
+  2) Dibuja una escena con 3 bloques de colores y mide el error de la detección contra la verdad.
+  3) Guarda foto_sim.jpg para correr:  python main.py --foto foto_sim.jpg --homografia homografia_sim.npz
+Los bloques se dibujan con caras laterales visibles (paralaje), como en la cámara real.
 """
 import math
+import sys
 
 import cv2
 import numpy as np
@@ -14,73 +20,89 @@ import numpy as np
 import config as cfg
 import vision
 
-W, H = 2000, 1500
-f = cfg.FOCAL_FALLBACK_REL * W
-K = np.array([[f, 0, W / 2], [0, f, H / 2], [0, 0, 1]], float)
-VERDAD = [(60.0, 50.0, 15.0), (110.0, 100.0, -25.0), (140.0, 45.0, 40.0)]   # x, y (mesa), ángulo
-CAMARA = np.array([140.0, 40.0, 560.0])   # posición de la cámara en el sistema de la mesa
-OBJETIVO = np.array([100.0, 70.0, 0.0])
+W, H = cfg.RESOLUCION
+CENTRO_IMG = np.array([W / 2, H / 2])
+MM_PX = 0.526                  # mm por píxel (≈19 px/cm como en la foto real)
+BASE_PX = np.array([350.0, 1000.0])   # píxel donde estaría la base del robot (abajo a la izquierda)
 
 
-def pose_look_at(C, objetivo):
-    z = objetivo - C
-    z /= np.linalg.norm(z)
-    up = np.array([0.0, 1.0, 0.0])
-    down = -(up - (up @ z) * z)
-    down /= np.linalg.norm(down)
-    x = np.cross(down, z)
-    R = np.vstack([x, down, z])
-    return cv2.Rodrigues(R)[0], -R @ C
+def px_a_robot_verdad(u, v):
+    """Verdad del simulador: x del robot hacia arriba de la imagen, y hacia la izquierda (sistema derecho)."""
+    return (BASE_PX[1] - v) * MM_PX, (BASE_PX[0] - u) * MM_PX
 
 
-rvec, tvec = pose_look_at(CAMARA, OBJETIVO)
+def robot_a_px_verdad(x, y):
+    return BASE_PX[0] - y / MM_PX, BASE_PX[1] - x / MM_PX
 
 
-def proy(pts3d):
-    return cv2.projectPoints(np.array(pts3d, np.float64), rvec, tvec, K, None)[0].reshape(-1, 2)
+def fondo(ruta):
+    if ruta:
+        img = cv2.imread(ruta)
+        assert img is not None, f"no pude abrir {ruta}"
+        return cv2.resize(img, (W, H))
+    img = np.full((H, W, 3), (200, 200, 205), np.uint8)
+    x0, y0, x1, y1 = 480, 150, 1650, 960
+    cv2.rectangle(img, (x0, y0), (x1, y1), (110, 120, 20), -1)     # BGR teal
+    for x in range(x0, x1, 19):
+        cv2.line(img, (x, y0), (x, y1), (200, 215, 150), 2)
+    for y in range(y0, y1, 19):
+        cv2.line(img, (x0, y), (x1, y), (200, 215, 150), 2)
+    return img
 
 
-img = np.full((H, W, 3), (175, 182, 186), np.uint8)   # mesa gris claro
+def dibujar_bloque(img, centro, ang, color):
+    """Cara superior cuadrada + cara lateral visible (desplazada hacia el centro de la imagen)."""
+    lado = cfg.BLOQUE_L / MM_PX
+    c = np.array(centro, float)
+    a = math.radians(ang)
+    R = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
+    top = np.array([(-1, -1), (1, -1), (1, 1), (-1, 1)]) * lado / 2 @ R.T + c
+    k = cfg.BLOQUE_H / 650.0                       # h/(D-h) con la cámara a ~67 cm
+    base = top - (top - CENTRO_IMG) * k            # la base se ve más cerca del centro
+    lateral = cv2.convexHull(np.vstack([top, base]).astype(np.float32)).astype(np.int32)
+    oscuro = tuple(int(v * 0.6) for v in color)
+    cv2.fillConvexPoly(img, lateral, oscuro)
+    cv2.fillConvexPoly(img, top.astype(np.int32), color)
 
-# marcadores (con margen blanco)
-d = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, cfg.ARUCO_DICT))
-h = cfg.ARUCO_LADO_MM / 2
-S = 240
-for i, (cx, cy) in cfg.REF_MESA.items():
-    q = 1.4 * h
-    cv2.fillConvexPoly(img, proy([(cx - q, cy + q, 0), (cx + q, cy + q, 0), (cx + q, cy - q, 0), (cx - q, cy - q, 0)]).astype(np.int32), (255, 255, 255))
-    mk = cv2.cvtColor(cv2.aruco.generateImageMarker(d, i, S), cv2.COLOR_GRAY2BGR)
-    dst = proy([(cx - h, cy + h, 0), (cx + h, cy + h, 0), (cx + h, cy - h, 0), (cx - h, cy - h, 0)]).astype(np.float32)
-    M = cv2.getPerspectiveTransform(np.float32([[0, 0], [S, 0], [S, S], [0, S]]), dst)
-    warp = cv2.warpPerspective(mk, M, (W, H))
-    m = cv2.warpPerspective(np.full((S, S), 255, np.uint8), M, (W, H)) > 0
-    img[m] = warp[m]
 
-# bloques: caras laterales oscuras, cara superior de color
-top_bgr = tuple(int(v) for v in cv2.cvtColor(np.uint8([[[110, 200, 220]]]), cv2.COLOR_HSV2BGR)[0, 0])
-side_bgr = tuple(int(v) for v in cv2.cvtColor(np.uint8([[[110, 200, 90]]]), cv2.COLOR_HSV2BGR)[0, 0])
-for (x, y, a) in VERDAD:
-    c, s = math.cos(math.radians(a)), math.sin(math.radians(a))
-    base = [(x + c * dx - s * dy, y + s * dx + c * dy)
-            for dx, dy in [(-cfg.BLOQUE_L / 2, -cfg.BLOQUE_A / 2), (cfg.BLOQUE_L / 2, -cfg.BLOQUE_A / 2),
-                           (cfg.BLOQUE_L / 2, cfg.BLOQUE_A / 2), (-cfg.BLOQUE_L / 2, cfg.BLOQUE_A / 2)]]
-    b0 = proy([(px, py, 0) for px, py in base]).astype(np.int32)
-    b1 = proy([(px, py, cfg.BLOQUE_H) for px, py in base]).astype(np.int32)
-    for j in range(4):
-        k = (j + 1) % 4
-        cv2.fillConvexPoly(img, np.array([b0[j], b0[k], b1[k], b1[j]]), side_bgr)
-    cv2.fillConvexPoly(img, b1, top_bgr)
+def main():
+    bg = fondo(sys.argv[1] if len(sys.argv) > 1 else None)
+    rng = np.random.default_rng(0)
 
-img = cv2.GaussianBlur(img, (3, 3), 0)
-img = np.clip(img.astype(np.int16) + np.random.default_rng(0).normal(0, 3, img.shape), 0, 255).astype(np.uint8)
-cv2.imwrite("foto_sim.jpg", img)
-print("Creada foto_sim.jpg")
+    # 1) calibración simulada: 6 puntos repartidos, un bloque por foto
+    calib_robot = [(60, -120), (60, -420), (230, -150), (230, -430), (400, -150), (400, -430)]
+    pares = []
+    for (x, y) in calib_robot:
+        u, v = robot_a_px_verdad(x, y)
+        img = bg.copy()
+        dibujar_bloque(img, (u, v), rng.uniform(-40, 40), (40, 40, 200))
+        c = vision.centro_unico(img)
+        pares.append((c, (x, y)))
+    Hm, res, loo = vision.calcular_homografia(pares)
+    cfg.HOMOGRAFIA_ARCHIVO = "homografia_sim.npz"
+    vision.guardar_homografia(Hm, (W, H), float(max(loo)), len(pares))
+    print(f"Calibración simulada: error del ajuste {res.max():.2f} mm, dejando uno afuera {max(loo):.2f} mm")
 
-# autoevaluación: ¿cuánto se equivoca la visión contra la verdad?
-pose, T, bloques = vision.procesar(img)
-print(f"Reproyección: {pose['err']:.2f} px. Bloques detectados: {len(bloques)} (reales: {len(VERDAD)})")
-for (x, y, a) in VERDAD:
-    mejor = min(bloques, key=lambda b: math.hypot(b["x"] - x, b["y"] - y))
-    e = math.hypot(mejor["x"] - x, mejor["y"] - y)
-    da = (mejor["ang"] - a + 45) % 90 - 45
-    print(f"  real ({x:.0f},{y:.0f}, {a:.0f}°) -> error de posición {e:.2f} mm, de ángulo {da:.1f}°")
+    # 2) escena de prueba con 3 bloques de colores
+    verdad = [((150, -200), 15.0, (40, 40, 200)),     # rojo
+              ((200, -330), -25.0, (30, 200, 230)),   # amarillo
+              ((320, -250), 40.0, (200, 80, 30))]     # azul
+    img = bg.copy()
+    for (x, y), a, col in verdad:
+        dibujar_bloque(img, robot_a_px_verdad(x, y), a, col)
+    cv2.imwrite("foto_sim.jpg", img)
+    info, bloques = vision.procesar(img, "homografia_sim.npz")
+    print(f"Manchas detectadas: {len(bloques)} (reales: {len(verdad)})")
+    for (x, y), a, _ in verdad:
+        if not bloques:
+            break
+        b = min(bloques, key=lambda b: math.hypot(b["x_r"] - x, b["y_r"] - y))
+        e = math.hypot(b["x_r"] - x, b["y_r"] - y)
+        da = (b["ang_r"] + a + 45) % 90 - 45   # en el sistema robot (x arriba, y izq.) el giro de imagen se invierte
+        print(f"  real ({x},{y}, {a:.0f}°) -> error {e:.2f} mm, ángulo {da:.1f}°, tamaño {b['tam_mm'][0]:.0f}x{b['tam_mm'][1]:.0f}, "
+              f"{'ok' if b['confiable'] else 'DUDOSO: ' + b['motivo']}")
+    vision.anotar(img, bloques, "foto_sim_anot.jpg")
+
+
+if __name__ == "__main__":
+    main()

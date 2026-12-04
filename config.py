@@ -4,10 +4,8 @@ Configuración central del TP. Todo lo que hay que ajustar en el taller está ac
 Los valores marcados [MEDIR] son PLACEHOLDERS: hay que reemplazarlos con medidas reales.
 Cuando estén todos verificados, poner CONFIG_VERIFICADA = True (sin eso, --real no corre).
 
-Convención del sistema de la MESA (importante para los marcadores ArUco):
-  - Pegar los 4 marcadores con la MISMA orientación (todos "derechos").
-  - El eje +X de la mesa va hacia la derecha del marcador y +Y hacia ARRIBA del marcador
-    (visto desde arriba, sistema derecho). REF_MESA da el centro de cada marcador en ese sistema.
+Sistema de coordenadas: TODO se trabaja en el sistema del ROBOT (mm). La homografía
+(calibrar_homografia.py) lleva directo píxel -> (x, y) del robot, con la cámara fija.
 """
 import math
 
@@ -16,7 +14,7 @@ DRY_RUN = True              # True: no manda nada al robot, solo imprime los com
 CONFIG_VERIFICADA = False   # pasar a True recién cuando todo [MEDIR] esté medido
 
 # ------------------------------------------------------------------ Robot
-ROBOT_IP = "192.168.5.1"    # del ejemplo del profe; confirmar con ping
+ROBOT_IP = "192.168.5.1"    # confirmado en el taller (puerto 29999)
 PORT = 29999
 SPEED_FACTOR = 20           # velocidad normal (empezar bajo, subir de a poco)
 SPEED_FINO = 10             # velocidad en el descenso final al bloque
@@ -34,33 +32,28 @@ T_AGARRE = 0.5              # s de espera tras prender la ventosa               
 T_SOLTAR = 0.3              # s de espera tras apagarla                                      [MEDIR]
 SIM_FALLAS_VENTOSA = 0      # solo DRY_RUN: cuántos agarres simular como fallidos (probar reintentos)
 
-# ------------------------------------------------------------------ Bloques y visión
+# ------------------------------------------------------------------ Bloques
 BLOQUE_L = 40.0             # mm                                                              [MEDIR]
 BLOQUE_A = 40.0             # mm                                                              [MEDIR]
 BLOQUE_H = 25.0             # mm (altura)                                                     [MEDIR]
-# Rangos HSV (OpenCV: H 0-179, S 0-255, V 0-255). Lista de (min, max); rojo necesita dos.
-# Poner V mínimo alto para no tomar las caras laterales (más oscuras) del bloque.          [MEDIR]
-HSV_RANGOS = [((100, 120, 120), (130, 255, 255))]
-MIN_AREA_PX = 400           # ignora manchas más chicas que esto
-TOL_DIM_MM = 6.0            # tolerancia entre medida detectada y BLOQUE_L/A
-NIVEL_MAX_INICIAL = 1       # 1 = todos los bloques arrancan sobre la mesa (caso de la consigna)
+TOL_DIM_MM = 10.0           # tolerancia de tamaño: la mancha incluye las caras laterales, que se ven un poco
 SOLIDEZ_MIN = 0.85          # área / área del rectángulo mínimo; menos = forma irregular
+MIN_AREA_PX = 800           # ignora manchas más chicas que esto (a ~1.9 px/mm un bloque de 40 mm son ~5800 px)
 
-ARUCO_DICT = "DICT_4X4_50"
-ARUCO_LADO_MM = 50.0        # lado exterior (negro) del marcador impreso
-# Centro de cada marcador en el sistema de la MESA (mm), medido con regla                  [MEDIR]
-REF_MESA = {0: (0.0, 0.0), 1: (200.0, 0.0), 2: (200.0, 140.0), 3: (0.0, 140.0)}
-# Mismo centro, pero en el sistema del ROBOT (mm): tocar cada marcador con la ventosa      [MEDIR]
-REF_ROBOT = {0: (170.0, -70.0), 1: (370.0, -70.0), 2: (370.0, 70.0), 3: (170.0, 70.0)}
-MIN_MARCADORES = 3          # mínimo de marcadores visibles para aceptar la foto
-ERROR_REPROY_MAX_PX = 3.0   # si solvePnP reproyecta peor que esto, se aborta
-RESIDUO_TRANSF_MAX_MM = 3.0 # si mesa->robot no cierra mejor que esto, hay una medida mal
-
-CALIB_ARCHIVO = "camara.npz"  # lo genera calibrar_camara.py
-FOCAL_FALLBACK_REL = 0.72     # si no hay calibración: f = 0.72 * lado mayor de la imagen (aprox. celular)
+# ------------------------------------------------------------------ Visión (cámara fija + homografía)
+# Color de la alfombra (OpenCV: H 0-179, S 0-255, V 0-255). Medido en la foto del taller: H~91, S~118, V~129.
+# Todo lo que NO sea de este color, dentro de la zona de trabajo, se considera bloque.
+ALFOMBRA_HSV = ((75, 50, 20), (105, 255, 255))
+APERTURA_PX = 11            # borra detalles finos (líneas de la cuadrícula, números); debe ser < ancho de un bloque
+# Zona de trabajo en píxeles (polígono). Solo se buscan bloques acá; deja afuera cintas, bordes, personas.
+# Valores para la foto de 1920x1080 del taller (interior de la cuadrícula).
+ROI_PX = [(500, 170), (1635, 170), (1635, 950), (500, 950)]
+HOMOGRAFIA_ARCHIVO = "homografia.npz"       # lo genera calibrar_homografia.py
+CALIB_PUNTOS_ARCHIVO = "calib_puntos.json"  # puntos de calibración (se pueden ir agregando)
+RESIDUO_HOMOGRAFIA_MAX_MM = 3.0             # si la calibración da peor que esto, se avisa
 
 # ------------------------------------------------------------------ Movimiento
-Z_MESA = 0.0                # Z (sistema robot) con la punta de la ventosa tocando la mesa    [MEDIR]
+Z_MESA = 0.0                # Z (sistema robot) con la punta de la ventosa tocando la alfombra [MEDIR] (alfombra ~2 mm)
 Z_SEGURA = 200.0            # Z de desplazamiento, mayor que la pila + margen                 [MEDIR]
 Z_APROX_MM = 30.0           # altura de aproximación sobre el punto de contacto
 CONTACTO_EXTRA_MM = 0.0     # negativo = aprieta un poco más (compresión de la ventosa)
@@ -82,9 +75,10 @@ ESPERA_REINTENTO_S = 3.0
 FOTO_CADA_PICK = True       # volver a fotografiar después de cada pila
 
 # ------------------------------------------------------------------ Cámara / salida
-FUENTE_FOTO = "archivo"     # "archivo": te pide la ruta de la foto; "camara": cv2.VideoCapture
+FUENTE_FOTO = "camara"      # "camara": webcam USB (C920); "archivo": te pide la ruta de la foto
 ARCHIVO_FOTO = None         # si se fija, siempre usa esa foto (pruebas)
-CAMARA_ID = 0               # índice o URL (ej: app tipo IP Webcam del celular)
+CAMARA_ID = 0               # índice de la cámara (probar 1 o 2 si abre la webcam de la notebook)
+RESOLUCION = (1920, 1080)   # la calibración vale SOLO para esta resolución
 CARPETA_SALIDA = "salidas"  # fotos originales y anotadas de cada corrida
 
 
@@ -96,13 +90,11 @@ def validar_config(real=False):
     if Z_SEGURA < z_min:
         errs.append(f"Z_SEGURA={Z_SEGURA} es baja: con {n_max} bloques debe ser >= {z_min:.0f} "
                     "(el bloque colgado de la ventosa no debe rozar la pila).")
-    if set(REF_MESA) != set(REF_ROBOT):
-        errs.append("REF_MESA y REF_ROBOT deben tener los mismos IDs.")
-    if len(REF_MESA) < MIN_MARCADORES:
-        errs.append("Hay menos referencias que MIN_MARCADORES.")
     r = math.hypot(*PILA_XY)
     if not (R_MIN <= r <= R_MAX):
         errs.append(f"La pila ({PILA_XY}) está a r={r:.0f} mm, fuera de [{R_MIN}, {R_MAX}].")
+    if len(ROI_PX) < 3:
+        errs.append("ROI_PX necesita al menos 3 puntos.")
     if real and not CONFIG_VERIFICADA:
         errs.append("CONFIG_VERIFICADA=False: hay valores [MEDIR] sin confirmar. "
                     "No se corre en modo real así.")

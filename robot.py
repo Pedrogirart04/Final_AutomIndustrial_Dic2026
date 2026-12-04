@@ -51,13 +51,19 @@ class Robot:
             raise RobotError(f"{nombre}{args} devolvió err={err} rsp={rsp}")
         return rsp
 
+    @staticmethod
+    def _numeros(rsp, nombre=""):
+        """Extrae los números de una respuesta, con o sin llaves: '{1,2,3}' o '1,2,3'."""
+        m = re.search(r"\{([^}]*)\}", str(rsp))
+        txt = m.group(1) if m else str(rsp)
+        try:
+            return [float(v) for v in txt.strip().strip(";").split(",")]
+        except ValueError:
+            raise RobotError(f"No pude interpretar la respuesta de {nombre}: {rsp!r}")
+
     def _leer(self, nombre):
         """GetPose / GetAngle -> lista de floats (sin imprimir, se usa en la espera)."""
-        rsp = self._cmd(nombre, silencioso=True)
-        m = re.search(r"\{([^}]*)\}", rsp)
-        if not m:
-            raise RobotError(f"No pude interpretar {nombre}: {rsp}")
-        return [float(v) for v in m.group(1).split(",")]
+        return self._numeros(self._cmd(nombre, silencioso=True), nombre)
 
     def _esperar(self, xyz=None, joints=None):
         """
@@ -134,11 +140,7 @@ class Robot:
     # -------------------------------------------------------------- lectura
     def obtener_pose(self):
         """Pose cartesiana real (x, y, z, rx, ry, rz) leída del robot."""
-        rsp = self._cmd("GetPose")
-        m = re.search(r"\{([^}]*)\}", rsp)
-        if not m:
-            raise RobotError(f"No pude interpretar la pose: {rsp}")
-        return tuple(float(v) for v in m.group(1).split(","))
+        return tuple(self._numeros(self._cmd("GetPose"), "GetPose"))
 
     def _pose_actual(self):
         if self.pose is not None:
@@ -203,10 +205,7 @@ class Robot:
         if self.dry:
             return True
         rsp = self._cmd(cfg.DI_TIPO, cfg.DI_VACIO)
-        m = re.search(r"\{(\d+)\}", rsp)
-        if not m:
-            raise RobotError(f"No pude leer el sensor de vacío: {rsp}")
-        return int(m.group(1)) == cfg.VALOR_VACIO_OK
+        return int(self._numeros(rsp, "DI")[0]) == cfg.VALOR_VACIO_OK
 
     # -------------------------------------------------------------- pick & place
     def pick(self, x, y, z_top, rz):

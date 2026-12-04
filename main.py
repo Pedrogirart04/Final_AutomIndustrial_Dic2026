@@ -19,15 +19,9 @@ from robot import Robot, RobotError
 
 
 def obtener_foto():
-    if cfg.FUENTE_FOTO == "camara":
-        cap = cv2.VideoCapture(cfg.CAMARA_ID)
-        for _ in range(5):      # descartar cuadros mientras se estabiliza la exposición
-            cap.read()
-        ok, img = cap.read()
-        cap.release()
-        if not ok:
-            raise vision.VisionError("No pude leer la cámara.")
-        return img
+    if cfg.FUENTE_FOTO == "camara" and not cfg.ARCHIVO_FOTO:
+        from camara import capturar
+        return capturar()
     ruta = cfg.ARCHIVO_FOTO or input("Ruta de la foto de la mesa: ").strip().strip('"')
     img = cv2.imread(ruta)
     if img is None:
@@ -41,14 +35,14 @@ def detectar(tag):
     os.makedirs(cfg.CARPETA_SALIDA, exist_ok=True)
     base = os.path.join(cfg.CARPETA_SALIDA, time.strftime("%Y%m%d_%H%M%S") + "_" + tag)
     cv2.imwrite(base + "_orig.jpg", img)
-    pose, T, bloques = vision.procesar(img)
-    vision.anotar(img, pose, bloques, base + "_anot.jpg")
-    print(f"[VISION:{tag}] marcadores={pose['ids']} reproyección={pose['err']:.2f}px "
-          f"cámara {pose['calibracion']} residuo mesa->robot={T.residuo:.2f}mm")
+    info, bloques = vision.procesar(img, cfg.HOMOGRAFIA_ARCHIVO)
+    vision.anotar(img, bloques, base + "_anot.jpg")
+    print(f"[VISION:{tag}] homografía de {info['n']} puntos, error máx. {info['residuo_max']:.2f} mm, "
+          f"{len(bloques)} manchas")
     for n, b in enumerate(bloques):
         estado = "PILA" if b["en_pila"] else ("ok" if b["confiable"] else "DUDOSO: " + b["motivo"])
         print(f"   bloque {n}: robot=({b['x_r']:.1f}, {b['y_r']:.1f}) ang={b['ang_r']:.0f} "
-              f"nivel={b['nivel']} -> {estado}")
+              f"tam={b['tam_mm'][0]:.0f}x{b['tam_mm'][1]:.0f} mm -> {estado}")
     return bloques
 
 
@@ -111,7 +105,10 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--foto", help="usar siempre esta foto (pruebas)")
     ap.add_argument("--real", action="store_true", help="enviar comandos al robot")
+    ap.add_argument("--homografia", help="archivo de homografía distinto del de config (pruebas)")
     args = ap.parse_args()
+    if args.homografia:
+        cfg.HOMOGRAFIA_ARCHIVO = args.homografia
     if args.foto:
         cfg.ARCHIVO_FOTO, cfg.FUENTE_FOTO, cfg.FOTO_CADA_PICK = args.foto, "archivo", False
     if args.real:
