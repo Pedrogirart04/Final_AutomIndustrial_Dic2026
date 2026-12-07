@@ -51,8 +51,10 @@ def calcular_homografia(pares):
     return H, res, loo
 
 
-def guardar_homografia(H, size, residuo_max, n):
-    np.savez(cfg.HOMOGRAFIA_ARCHIVO, H=H, size=np.array(size), residuo_max=residuo_max, n=n)
+def guardar_homografia(H, size, residuo_max, n, hull_px=None):
+    """hull_px: casco convexo (en píxeles) de los puntos de calibración: define la zona donde la calibración vale."""
+    hull = np.zeros((0, 2)) if hull_px is None else np.array(hull_px, np.float64).reshape(-1, 2)
+    np.savez(cfg.HOMOGRAFIA_ARCHIVO, H=H, size=np.array(size), residuo_max=residuo_max, n=n, hull=hull)
 
 
 def cargar_homografia(shape, archivo=None):
@@ -64,7 +66,11 @@ def cargar_homografia(shape, archivo=None):
     if (w, h) != (shape[1], shape[0]):
         raise VisionError(f"La foto es {shape[1]}x{shape[0]} y la calibración {w}x{h}. "
                           "Usar la misma resolución (cfg.RESOLUCION) o recalibrar.")
-    return dict(H=d["H"].astype(np.float64), residuo_max=float(d["residuo_max"]), n=int(d["n"]))
+    hull = d["hull"] if "hull" in d.files and len(d["hull"]) >= 3 else None
+    if hull is not None:     # se agranda un poco alrededor de su centro: tolera cajas apenas fuera del último punto
+        c = hull.mean(0)
+        hull = (c + (hull - c) * cfg.HULL_EXPANSION).astype(np.float32)
+    return dict(H=d["H"].astype(np.float64), residuo_max=float(d["residuo_max"]), n=int(d["n"]), hull=hull)
 
 
 def px_a_robot(H, pts):
@@ -117,22 +123,21 @@ def _reducir_angulo(a, cuadrado):
     return (a + 45) % 90 - 45 if cuadrado else (a + 90) % 180 - 90
 
 
-def detectar_bloques(img, H):
-    L, A = cfg.BLOQUE_L, cfg.BLOQUE_A
-    cuadrado = abs(L - A) < 2.0
+def detectar_bloques(img, H, hull=None):
+    """Cada mancha dentro de la zona de trabajo es una figura candidata; se levanta por su centroide."""
     roi_int = cv2.erode(_roi_mask(img.shape), np.ones((5, 5), np.uint8))
     bloques = []
     for cnt, (cu, cv_) in _manchas(img):
         rect = cv2.minAreaRect(cnt)
         box = cv2.boxPoints(rect)                           # 4x2 en píxeles
-        area = cv2.contourArea(cnt)
-        solidez = area / max(rect[1][0] * rect[1][1], 1.0)
+        solidez = cv2.contourArea(cnt) / max(rect[1][0] * rect[1][1], 1.0)
 
         boxr = px_a_robot(H, box)
         l1, l2 = np.linalg.norm(boxr[1] - boxr[0]), np.linalg.norm(boxr[2] - boxr[1])
-        lo, hi = sorted((l1, l2))
-        err = max(abs(lo - min(L, A)), abs(hi - max(L, A)))
-        # ángulo en el sistema del robot: dirección del lado largo (o cualquiera si es cuadrado)
+        lado_c, lado_l = sorted((l1, l2))
+        area_mm2 = float(cv2.contourArea(px_a_robot(H, cnt.reshape(-1, 2)).astype(np.float32)))
+        cuadrado = lado_l / max(lado_c, 1e-6) < 1.15
+        # ángulo en el sistema del robot: dirección del lado largo (cualquiera si es casi cuadrado)
         v = (boxr[1] - boxr[0]) if (cuadrado or l1 >= l2) else (boxr[2] - boxr[1])
         ang = _reducir_angulo(math.degrees(math.atan2(v[1], v[0])), cuadrado)
         xr, yr = px_a_robot(H, [(cu, cv_)])[0]
@@ -141,24 +146,30 @@ def detectar_bloques(img, H):
         cv2.drawContours(blob, [cnt], -1, 255, -1)
         motivo = ""
         if (blob > 0)[roi_int == 0].any():
-            motivo = "toca el borde de la zona de trabajo (puede estar cortado)"
-        elif err > cfg.TOL_DIM_MM:
-            motivo = (f"mide {l1:.0f}x{l2:.0f} mm (esperado {L:.0f}x{A:.0f}): posible bloque apilado, "
-                      "inclinado, pegado a otro u objeto ajeno")
+            motivo = "toca el borde de la zona de trabajo (puede estar cortada)"
+        elif hull is not None and cv2.pointPolygonTest(hull.reshape(-1, 1, 2), (float(cu), float(cv_)), False) < 0:
+            motivo = "fuera de la zona calibrada (la posición puede tener error grande: agregar puntos de calibración ahí)"
+        elif lado_c < cfg.LADO_MIN_MM:
+            motivo = f"muy chica ({lado_c:.0f}x{lado_l:.0f} mm): ruido o marca"
+        elif lado_l > cfg.LADO_MAX_MM or area_mm2 > cfg.AREA_MAX_MM2:
+            motivo = (f"muy grande ({lado_c:.0f}x{lado_l:.0f} mm, {area_mm2:.0f} mm2): "
+                      "cajas pegadas u objeto ajeno")
         elif solidez < cfg.SOLIDEZ_MIN:
             motivo = f"forma irregular (solidez {solidez:.2f})"
 
         bloques.append(dict(
-            x_r=float(xr), y_r=float(yr), ang_r=float(ang), nivel=1, z_top=cfg.BLOQUE_H,
+            x_r=float(xr), y_r=float(yr), ang_r=float(ang),
             confiable=(motivo == ""), motivo=motivo,
             en_pila=math.hypot(xr - cfg.PILA_XY[0], yr - cfg.PILA_XY[1]) < cfg.PILA_RADIO,
-            px=(int(cu), int(cv_)), cnt=cnt, tam_mm=(float(l1), float(l2))))
+            px=(int(cu), int(cv_)), cnt=cnt, tam_mm=(float(l1), float(l2)), area_mm2=area_mm2))
     return bloques
 
 
 def candidatos(bloques):
-    """Bloques que se pueden pickear: confiables y fuera de la pila. Los más cercanos a la base primero."""
+    """Figuras que se pueden pickear: confiables y fuera de la pila, en el orden de cfg.ORDEN_PICK."""
     c = [b for b in bloques if b["confiable"] and not b["en_pila"]]
+    if cfg.ORDEN_PICK == "grande":
+        return sorted(c, key=lambda b: -b["area_mm2"])
     return sorted(c, key=lambda b: math.hypot(b["x_r"], b["y_r"]))
 
 
@@ -167,7 +178,7 @@ def procesar(img, archivo_homografia=None):
     if info["residuo_max"] > cfg.RESIDUO_HOMOGRAFIA_MAX_MM:
         print(f"[AVISO] La calibración guardada tiene error máx. {info['residuo_max']:.1f} mm "
               f"(> {cfg.RESIDUO_HOMOGRAFIA_MAX_MM}). Conviene recalibrar.")
-    return info, detectar_bloques(img, info["H"])
+    return info, detectar_bloques(img, info["H"], info["hull"])
 
 
 def anotar(img, bloques, ruta):

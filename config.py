@@ -32,13 +32,22 @@ T_AGARRE = 0.5              # s de espera tras prender la ventosa               
 T_SOLTAR = 0.3              # s de espera tras apagarla                                      [MEDIR]
 SIM_FALLAS_VENTOSA = 0      # solo DRY_RUN: cuántos agarres simular como fallidos (probar reintentos)
 
-# ------------------------------------------------------------------ Bloques
-BLOQUE_L = 40.0             # mm                                                              [MEDIR]
-BLOQUE_A = 40.0             # mm                                                              [MEDIR]
-BLOQUE_H = 25.0             # mm (altura)                                                     [MEDIR]
-TOL_DIM_MM = 10.0           # tolerancia de tamaño: la mancha incluye las caras laterales, que se ven un poco
+# ------------------------------------------------------------------ Cajas (el código NO depende de un tamaño exacto)
+# Cualquier figura simple (rectángulo) dentro de estos rangos se levanta por su centroide.
+# Las medidas de la mancha vienen infladas ~10-25 mm por las caras laterales: los rangos son amplios a propósito.
+LADO_MIN_MM = 20.0          # lado corto mínimo de la mancha (menos = ruido / marca)
+LADO_MAX_MM = 200.0         # lado largo máximo (más = objeto ajeno)
+AREA_MAX_MM2 = 11000.0      # área máxima de una mancha; más = probablemente dos cajas pegadas   [AJUSTAR]
 SOLIDEZ_MIN = 0.85          # área / área del rectángulo mínimo; menos = forma irregular
-MIN_AREA_PX = 800           # ignora manchas más chicas que esto (a ~1.9 px/mm un bloque de 40 mm son ~5800 px)
+MIN_AREA_PX = 800           # ignora manchas más chicas que esto
+ORDEN_PICK = "grande"       # "grande": la de mayor área primero (queda abajo en la pila, más estable); "cerca": la más cercana a la base
+
+# Alturas: la foto cenital no las da. Con sensor de vacío se miden al agarrar (ver robot.pick).
+ALTURA_MAX_CAJA = 55.0      # altura de la caja más alta esperada (mm), con margen              [MEDIR]
+ALTURA_MIN_CAJA = 15.0      # no se baja de acá buscando contacto (protege la alfombra)
+ALTURA_FIJA = 50.0          # SOLO si no hay sensor (DI_VACIO=None): altura que se asume para todas
+PASO_BUSQUEDA_MM = 2.0      # bajada de a este paso mientras se busca el contacto
+SIM_ALTURA_CAJA = 50.0      # solo DRY_RUN con sensor: altura simulada de la caja a agarrar
 
 # ------------------------------------------------------------------ Visión (cámara fija + homografía)
 # Color de la alfombra (OpenCV: H 0-179, S 0-255, V 0-255). Medido en la foto del taller: H~91, S~118, V~129.
@@ -50,11 +59,12 @@ APERTURA_PX = 11            # borra detalles finos (líneas de la cuadrícula, n
 ROI_PX = [(500, 170), (1635, 170), (1635, 950), (500, 950)]
 HOMOGRAFIA_ARCHIVO = "homografia.npz"       # lo genera calibrar_homografia.py
 CALIB_PUNTOS_ARCHIVO = "calib_puntos.json"  # puntos de calibración (se pueden ir agregando)
-RESIDUO_HOMOGRAFIA_MAX_MM = 3.0             # si la calibración da peor que esto, se avisa
+HULL_EXPANSION = 1.25                       # la zona calibrada se agranda 25% alrededor de los puntos
+RESIDUO_HOMOGRAFIA_MAX_MM = 6.0             # si la calibración da peor que esto, se avisa (la ventosa tolera ~±15 mm en una cara de 50 mm)
 
 # ------------------------------------------------------------------ Movimiento
 Z_MESA = 0.0                # Z (sistema robot) con la punta de la ventosa tocando la alfombra [MEDIR] (alfombra ~2 mm)
-Z_SEGURA = 200.0            # Z de desplazamiento, mayor que la pila + margen                 [MEDIR]
+Z_SEGURA = 260.0            # Z de desplazamiento: mayor que la pila completa + caja en mano  [MEDIR]
 Z_APROX_MM = 30.0           # altura de aproximación sobre el punto de contacto
 CONTACTO_EXTRA_MM = 0.0     # negativo = aprieta un poco más (compresión de la ventosa)
 MARGEN_SOLTAR_MM = 2.0      # al apilar, suelta a esta altura sobre la pila
@@ -69,7 +79,7 @@ PILA_RADIO = 60.0           # mm: bloques detectados dentro de este radio se con
 # ------------------------------------------------------------------ Tarea
 AUTO_APILAR = True          # True: apila todos los bloques que detecte
 N_BLOQUES = 3               # si AUTO_APILAR = False, cuántos apilar
-MAX_BLOQUES_AUTO = 5        # tope de seguridad en modo automático (condiciona Z_SEGURA)
+MAX_BLOQUES_AUTO = 3        # tope de seguridad en modo automático (condiciona Z_SEGURA)
 MAX_REINTENTOS = 3          # reintentos de agarre por bloque
 ESPERA_REINTENTO_S = 3.0
 FOTO_CADA_PICK = True       # volver a fotografiar después de cada pila
@@ -86,10 +96,10 @@ def validar_config(real=False):
     """Chequeos de coherencia antes de arrancar. Lanza ValueError con todos los problemas."""
     errs = []
     n_max = MAX_BLOQUES_AUTO if AUTO_APILAR else N_BLOQUES
-    z_min = Z_MESA + (n_max + 1) * BLOQUE_H + 30.0
+    z_min = Z_MESA + (n_max + 1) * ALTURA_MAX_CAJA + 30.0
     if Z_SEGURA < z_min:
-        errs.append(f"Z_SEGURA={Z_SEGURA} es baja: con {n_max} bloques debe ser >= {z_min:.0f} "
-                    "(el bloque colgado de la ventosa no debe rozar la pila).")
+        errs.append(f"Z_SEGURA={Z_SEGURA} es baja: con {n_max} cajas de hasta {ALTURA_MAX_CAJA} mm debe ser >= "
+                    f"{z_min:.0f} (la caja colgada de la ventosa no debe rozar la pila).")
     r = math.hypot(*PILA_XY)
     if not (R_MIN <= r <= R_MAX):
         errs.append(f"La pila ({PILA_XY}) está a r={r:.0f} mm, fuera de [{R_MIN}, {R_MAX}].")

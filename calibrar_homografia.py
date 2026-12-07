@@ -77,6 +77,13 @@ def agregar(pts):
     cv2.circle(marca, (int(c[0]), int(c[1])), 8, (0, 0, 255), -1)
     cv2.imwrite(os.path.join(cfg.CARPETA_SALIDA, f"calib_{len(pts)}.jpg"), marca)
     x, y, z = pose_robot()
+    if abs(x) > 700 or abs(y) > 700 or not (0 < z < 700):
+        raise ValueError(f"Pose imposible x={x} y={y} z={z} (¿typo? el alcance del robot es ~450 mm). No se guardó el punto.")
+    zs = [p["z"] for p in pts]
+    if zs and abs(z - float(np.median(zs))) > 5.0:
+        if input(f"  [AVISO] z={z:.1f} difiere más de 5 mm de los puntos anteriores (~{np.median(zs):.1f}). "
+                 "¿Es correcto? (s/n): ").strip().lower() != "s":
+            raise ValueError("Punto descartado; repetirlo.")
     pts.append(dict(px=[c[0], c[1]], robot=[x, y], z=z, size=[img.shape[1], img.shape[0]]))
     guardar_puntos(pts)
 
@@ -99,13 +106,17 @@ def calcular(pts):
     if area < 0.3 * area_roi:
         print("[AVISO] Los puntos cubren poca superficie de la zona de trabajo: repartirlos más hacia las esquinas.")
     zs = [p["z"] for p in pts]
-    print(f"Z al tocar las caras superiores: promedio {np.mean(zs):.1f} mm (dispersión {np.ptp(zs):.1f} mm)."
-          f"\n  -> Z_MESA sugerido = {np.mean(zs) - cfg.BLOQUE_H - cfg.CONTACTO_EXTRA_MM:.1f} (si tocaste la cara superior con BLOQUE_H={cfg.BLOQUE_H})")
+    try:
+        h = float(input("Altura de la caja usada para calibrar, en mm (Enter = omitir): ").replace(",", "."))
+        print(f"Z al tocar las caras superiores: promedio {np.mean(zs):.1f} mm (dispersión {np.ptp(zs):.1f} mm)."
+              f"\n  -> Z_MESA sugerido = {np.mean(zs) - h - cfg.CONTACTO_EXTRA_MM:.1f}")
+    except ValueError:
+        print(f"Z al tocar las caras superiores: promedio {np.mean(zs):.1f} mm (dispersión {np.ptp(zs):.1f} mm).")
     if err > cfg.RESIDUO_HOMOGRAFIA_MAX_MM:
         print(f"[AVISO] Error {err:.1f} mm > {cfg.RESIDUO_HOMOGRAFIA_MAX_MM}. Revisar el punto dudoso o agregar más puntos.")
     size = pts[-1]["size"]
     if input("¿Guardar esta calibración? (s/n): ").strip().lower() == "s":
-        vision.guardar_homografia(H, size, err, len(pts))
+        vision.guardar_homografia(H, size, err, len(pts), cv2.convexHull(px).reshape(-1, 2))
         print(f"Guardado {cfg.HOMOGRAFIA_ARCHIVO}")
 
 

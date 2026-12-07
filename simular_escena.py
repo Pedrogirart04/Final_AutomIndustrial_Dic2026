@@ -50,14 +50,13 @@ def fondo(ruta):
     return img
 
 
-def dibujar_bloque(img, centro, ang, color):
+def dibujar_bloque(img, centro, ang, color, L=95.0, A=50.0, alto=50.0):
     """Cara superior cuadrada + cara lateral visible (desplazada hacia el centro de la imagen)."""
-    lado = cfg.BLOQUE_L / MM_PX
     c = np.array(centro, float)
     a = math.radians(ang)
     R = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
-    top = np.array([(-1, -1), (1, -1), (1, 1), (-1, 1)]) * lado / 2 @ R.T + c
-    k = cfg.BLOQUE_H / 650.0                       # h/(D-h) con la cámara a ~67 cm
+    top = np.array([(-1, -1), (1, -1), (1, 1), (-1, 1)]) * np.array([L, A]) / MM_PX / 2 @ R.T + c
+    k = alto / (670.0 - alto)                       # h/(D-h) con la cámara a ~67 cm
     base = top - (top - CENTRO_IMG) * k            # la base se ve más cerca del centro
     lateral = cv2.convexHull(np.vstack([top, base]).astype(np.float32)).astype(np.int32)
     oscuro = tuple(int(v * 0.6) for v in color)
@@ -75,7 +74,7 @@ def main():
     for (x, y) in calib_robot:
         u, v = robot_a_px_verdad(x, y)
         img = bg.copy()
-        dibujar_bloque(img, (u, v), rng.uniform(-40, 40), (40, 40, 200))
+        dibujar_bloque(img, (u, v), rng.uniform(-40, 40), (240, 240, 240))
         c = vision.centro_unico(img)
         pares.append((c, (x, y)))
     Hm, res, loo = vision.calcular_homografia(pares)
@@ -84,22 +83,22 @@ def main():
     print(f"Calibración simulada: error del ajuste {res.max():.2f} mm, dejando uno afuera {max(loo):.2f} mm")
 
     # 2) escena de prueba con 3 bloques de colores
-    verdad = [((150, -200), 15.0, (40, 40, 200)),     # rojo
-              ((200, -330), -25.0, (30, 200, 230)),   # amarillo
-              ((320, -250), 40.0, (200, 80, 30))]     # azul
+    verdad = [((150, -200), 15.0, (240, 240, 240), (95, 50, 50)),     # caja 1: blanca 95x50x50
+              ((200, -330), -25.0, (235, 235, 235), (95, 50, 50)),    # caja 2: blanca 95x50x50
+              ((320, -250), 40.0, (245, 245, 245), (120, 50, 37.5))]  # caja 3: blanca 120x50x37.5
     img = bg.copy()
-    for (x, y), a, col in verdad:
-        dibujar_bloque(img, robot_a_px_verdad(x, y), a, col)
+    for (x, y), a, col, (L, A, Hh) in verdad:
+        dibujar_bloque(img, robot_a_px_verdad(x, y), a, col, L, A, Hh)
     cv2.imwrite("foto_sim.jpg", img)
     info, bloques = vision.procesar(img, "homografia_sim.npz")
     print(f"Manchas detectadas: {len(bloques)} (reales: {len(verdad)})")
-    for (x, y), a, _ in verdad:
+    for (x, y), a, _, _ in verdad:
         if not bloques:
             break
         b = min(bloques, key=lambda b: math.hypot(b["x_r"] - x, b["y_r"] - y))
         e = math.hypot(b["x_r"] - x, b["y_r"] - y)
         da = (b["ang_r"] + a + 45) % 90 - 45   # en el sistema robot (x arriba, y izq.) el giro de imagen se invierte
-        print(f"  real ({x},{y}, {a:.0f}°) -> error {e:.2f} mm, ángulo {da:.1f}°, tamaño {b['tam_mm'][0]:.0f}x{b['tam_mm'][1]:.0f}, "
+        print(f"  real ({x},{y}, {a:.0f}°) -> error {e:.2f} mm, ángulo {da:.1f}°, tamaño≈{b['tam_mm'][0]:.0f}x{b['tam_mm'][1]:.0f}, "
               f"{'ok' if b['confiable'] else 'DUDOSO: ' + b['motivo']}")
     vision.anotar(img, bloques, "foto_sim_anot.jpg")
 
