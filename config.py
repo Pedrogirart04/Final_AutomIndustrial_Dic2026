@@ -87,7 +87,7 @@ FOTO_CADA_PICK = True       # volver a fotografiar después de cada pila
 # ------------------------------------------------------------------ Cámara / salida
 FUENTE_FOTO = "camara"      # "camara": webcam USB (C920); "archivo": te pide la ruta de la foto
 ARCHIVO_FOTO = None         # si se fija, siempre usa esa foto (pruebas)
-CAMARA_ID = 0               # índice de la cámara (probar 1 o 2 si abre la webcam de la notebook)
+CAMARA_ID = 1               # índice de la cámara (probar 1 o 2 si abre la webcam de la notebook)
 RESOLUCION = (1920, 1080)   # la calibración vale SOLO para esta resolución
 CARPETA_SALIDA = "salidas"  # fotos originales y anotadas de cada corrida
 
