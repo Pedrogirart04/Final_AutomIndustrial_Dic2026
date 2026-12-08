@@ -1,0 +1,5 @@
+salidas/
+__pycache__/
+foto_*.jpg
+homografia_sim.npz
+tabla_robot_sim.json
