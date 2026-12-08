@@ -1,16 +1,11 @@
 """
-Prueba de TODO el flujo (calibración + detección + main) sin robot ni cámara.
+Prueba sin robot ni cámara: dibuja discos ocre (con volumen) sobre una foto de la tabla y mide el error.
 
-  python simular_escena.py [foto_alfombra_vacia.jpg]
-
-Si se pasa una foto real de la alfombra vacía, se dibujan bloques sobre ella (prueba más realista).
-Si no, se dibuja una alfombra sintética. Pasos:
-  1) Simula 6 fotos de calibración (un bloque por foto, posición robot conocida), calcula la homografía
-     con el MISMO código que calibrar_homografia.py y la guarda en homografia_sim.npz.
-  2) Dibuja una escena con 3 bloques de colores y mide el error de la detección contra la verdad.
-  3) Guarda foto_sim.jpg para correr:  python main.py --foto foto_sim.jpg --homografia homografia_sim.npz
-Los bloques se dibujan con caras laterales visibles (paralaje), como en la cámara real.
+  python simular_escena.py [foto_tabla_vacia.jpg] [--ocupar] [--obstaculo]
+      --ocupar      pone un disco chico en T1      --obstaculo   pone una pared de 12 cm junto a un disco
+  python main.py --foto foto_sim.jpg --calibracion tabla_robot_sim.json
 """
+import json
 import math
 import sys
 
@@ -20,87 +15,81 @@ import numpy as np
 import config as cfg
 import vision
 
-W, H = cfg.RESOLUCION
-CENTRO_IMG = np.array([W / 2, H / 2])
-MM_PX = 0.526                  # mm por píxel (≈19 px/cm como en la foto real)
-BASE_PX = np.array([350.0, 1000.0])   # píxel donde estaría la base del robot (abajo a la izquierda)
+A_SIM = [[-1.0, 0.0, 60.0], [0.0, 1.0, 143.0]]      # grilla -> robot (parecida a la del taller)
+DISCOS_SIM = [((250, 70), 120.0), ((100, 200), 60.0), ((230, 180), 60.0)]   # (centro en grilla mm, diámetro)
 
 
-def px_a_robot_verdad(u, v):
-    """Verdad del simulador: x del robot hacia arriba de la imagen, y hacia la izquierda (sistema derecho)."""
-    return (BASE_PX[1] - v) * MM_PX, (BASE_PX[0] - u) * MM_PX
+def camara(img):
+    """Pose de la cámara (rvec, tvec) respecto de la grilla."""
+    K = vision.matriz_camara(img.shape)
+    obj = np.c_[np.array(cfg.MARCO_MM), np.zeros(4)].astype(float)
+    px = vision.esquinas_tabla(img).astype(float)
+    _, rvec, tvec = cv2.solvePnP(obj, px, K, None, flags=cv2.SOLVEPNP_ITERATIVE)
+    return K, rvec, tvec
 
 
-def robot_a_px_verdad(x, y):
-    return BASE_PX[0] - y / MM_PX, BASE_PX[1] - x / MM_PX
-
-
-def fondo(ruta):
-    if ruta:
-        img = cv2.imread(ruta)
-        assert img is not None, f"no pude abrir {ruta}"
-        return cv2.resize(img, (W, H))
-    img = np.full((H, W, 3), (200, 200, 205), np.uint8)
-    x0, y0, x1, y1 = 480, 150, 1650, 960
-    cv2.rectangle(img, (x0, y0), (x1, y1), (110, 120, 20), -1)     # BGR teal
-    for x in range(x0, x1, 19):
-        cv2.line(img, (x, y0), (x, y1), (200, 215, 150), 2)
-    for y in range(y0, y1, 19):
-        cv2.line(img, (x0, y), (x1, y), (200, 215, 150), 2)
+def tabla_sintetica():
+    img = np.full((1080, 1920, 3), (200, 200, 205), np.uint8)
+    K = vision.matriz_camara(img.shape)
+    obj = np.c_[np.array(cfg.MARCO_MM), np.zeros(4)].astype(float)
+    px = cv2.projectPoints(obj, np.zeros(3), np.array([-285.0, -205.0, 670.0]), K, None)[0]
+    cv2.fillConvexPoly(img, px.astype(np.int32), (110, 120, 20))
     return img
 
 
-def dibujar_bloque(img, centro, ang, color, L=95.0, A=50.0, alto=50.0):
-    """Cara superior cuadrada + cara lateral visible (desplazada hacia el centro de la imagen)."""
-    c = np.array(centro, float)
-    a = math.radians(ang)
-    R = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
-    top = np.array([(-1, -1), (1, -1), (1, 1), (-1, 1)]) * np.array([L, A]) / MM_PX / 2 @ R.T + c
-    k = alto / (670.0 - alto)                       # h/(D-h) con la cámara a ~67 cm
-    base = top - (top - CENTRO_IMG) * k            # la base se ve más cerca del centro
-    lateral = cv2.convexHull(np.vstack([top, base]).astype(np.float32)).astype(np.int32)
-    oscuro = tuple(int(v * 0.6) for v in color)
-    cv2.fillConvexPoly(img, lateral, oscuro)
-    cv2.fillConvexPoly(img, top.astype(np.int32), color)
+def _proyectar(K, rvec, tvec, xy, z):                      # z negativo = hacia la cámara
+    return cv2.projectPoints(np.c_[xy, np.full(len(xy), -z)].astype(float), rvec, tvec, K, None)[0].reshape(-1, 2)
+
+
+def dibujar_disco(img, K, rvec, tvec, centro, diam, base=0.0):
+    t = np.linspace(0, 2 * math.pi, 120, endpoint=False)
+    aro = np.c_[centro[0] + diam / 2 * np.cos(t), centro[1] + diam / 2 * np.sin(t)]
+    capas = [_proyectar(K, rvec, tvec, aro, z) for z in (base, base + cfg.DISCOS[diam])]
+    cv2.fillConvexPoly(img, cv2.convexHull(np.vstack(capas).astype(np.int32)), (30, 105, 150))
+    cv2.fillConvexPoly(img, capas[1].astype(np.int32), (40, 140, 200))
+
+
+def dibujar_pared(img, K, rvec, tvec, x, y, ancho=20.0, largo=100.0, alto=120.0):
+    esquinas = np.array([(x, y), (x + ancho, y), (x + ancho, y + largo), (x, y + largo)], float)
+    capas = [_proyectar(K, rvec, tvec, esquinas, z) for z in (0.0, alto)]
+    cv2.fillConvexPoly(img, cv2.convexHull(np.vstack(capas).astype(np.int32)), (190, 190, 190))
+    cv2.fillConvexPoly(img, capas[1].astype(np.int32), (225, 225, 225))
 
 
 def main():
-    bg = fondo(sys.argv[1] if len(sys.argv) > 1 else None)
-    rng = np.random.default_rng(0)
-
-    # 1) calibración simulada: 6 puntos repartidos, un bloque por foto
-    calib_robot = [(60, -120), (60, -420), (230, -150), (230, -430), (400, -150), (400, -430)]
-    pares = []
-    for (x, y) in calib_robot:
-        u, v = robot_a_px_verdad(x, y)
-        img = bg.copy()
-        dibujar_bloque(img, (u, v), rng.uniform(-40, 40), (240, 240, 240))
-        c = vision.centro_unico(img)
-        pares.append((c, (x, y)))
-    Hm, res, loo = vision.calcular_homografia(pares)
-    cfg.HOMOGRAFIA_ARCHIVO = "homografia_sim.npz"
-    vision.guardar_homografia(Hm, (W, H), float(max(loo)), len(pares))
-    print(f"Calibración simulada: error del ajuste {res.max():.2f} mm, dejando uno afuera {max(loo):.2f} mm")
-
-    # 2) escena de prueba con 3 bloques de colores
-    verdad = [((150, -200), 15.0, (240, 240, 240), (95, 50, 50)),     # caja 1: blanca 95x50x50
-              ((200, -330), -25.0, (235, 235, 235), (95, 50, 50)),    # caja 2: blanca 95x50x50
-              ((320, -250), 40.0, (245, 245, 245), (120, 50, 37.5))]  # caja 3: blanca 120x50x37.5
-    img = bg.copy()
-    for (x, y), a, col, (L, A, Hh) in verdad:
-        dibujar_bloque(img, robot_a_px_verdad(x, y), a, col, L, A, Hh)
+    fotos = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if fotos:
+        img = cv2.imread(fotos[0])
+        assert img is not None, f"no pude abrir {fotos[0]}"
+    else:
+        img = tabla_sintetica()
+    K, rvec, tvec = camara(img)
+    escena = list(DISCOS_SIM)
+    if "--ocupar" in sys.argv:
+        escena[2] = ((65, 65), 60.0)
+    if "--obstaculo" in sys.argv:
+        dibujar_pared(img, K, rvec, tvec, 140, 150)          # junto al disco de (100, 200)
+    for c, d in escena:
+        dibujar_disco(img, K, rvec, tvec, c, d)
     cv2.imwrite("foto_sim.jpg", img)
-    info, bloques = vision.procesar(img, "homografia_sim.npz")
-    print(f"Manchas detectadas: {len(bloques)} (reales: {len(verdad)})")
-    for (x, y), a, _, _ in verdad:
-        if not bloques:
+    with open("tabla_robot_sim.json", "w") as f:
+        json.dump(dict(A=A_SIM, z_mesa=60.0), f)
+    calib = vision.cargar_calibracion("tabla_robot_sim.json")
+    tabla, discos, obstaculos = vision.procesar(img, calib)
+    print(f"Discos {len(discos)} (reales {len(escena)}), obstáculos {len(obstaculos)}; cámara a {tabla['altura_cam']:.0f} mm")
+    for c, d in escena:
+        if not discos:
             break
-        b = min(bloques, key=lambda b: math.hypot(b["x_r"] - x, b["y_r"] - y))
-        e = math.hypot(b["x_r"] - x, b["y_r"] - y)
-        da = (b["ang_r"] + a + 45) % 90 - 45   # en el sistema robot (x arriba, y izq.) el giro de imagen se invierte
-        print(f"  real ({x},{y}, {a:.0f}°) -> error {e:.2f} mm, ángulo {da:.1f}°, tamaño≈{b['tam_mm'][0]:.0f}x{b['tam_mm'][1]:.0f}, "
-              f"{'ok' if b['confiable'] else 'DUDOSO: ' + b['motivo']}")
-    vision.anotar(img, bloques, "foto_sim_anot.jpg")
+        real = vision.grilla_a_robot(A_SIM, c)
+        o = min(discos, key=lambda o: math.hypot(o["x_r"] - real[0], o["y_r"] - real[1]))
+        print(f"  Ø{d:.0f} en {c}: error {math.hypot(o['x_r'] - real[0], o['y_r'] - real[1]):.1f} mm, "
+              f"clasificado Ø{o['diam']:.0f}, {'ok' if o['confiable'] else 'NO: ' + o['motivo']}")
+    elegido = None
+    cand = vision.candidatos(discos)
+    if cand:
+        elegido = vision.elegir_pila(cand[0], discos, obstaculos, calib["A"])[0]
+        print(f"Torre en T{elegido + 1}")
+    vision.anotar(img, tabla, discos, obstaculos, "foto_sim_anot.jpg", elegido)
 
 
 if __name__ == "__main__":

@@ -24,9 +24,9 @@ class Robot:
         self.dry = cfg.DRY_RUN if dry_run is None else dry_run
         self.r = None
         self.pose = None      # (x, y, z) del último movimiento; None = desconocida
-        self.rz = 0.0
         self.en_reposo = False
-        self._vent_on = False     # estado de la ventosa (para el sensor simulado)
+        self._vent_on = False     # estado de la ventosa
+        self._retener = False     # tras un error con la ventosa prendida: no apagarla
         self._agarre_sim = False
         self._fallas_sim = cfg.SIM_FALLAS_VENTOSA
 
@@ -119,11 +119,15 @@ class Robot:
             self._cmd("SpeedFactor", cfg.SPEED_FACTOR)
 
     def desconectar(self):
-        for f in (lambda: self.ventosa(False), lambda: self._cmd("DisableRobot")):
-            try:
-                f()
-            except Exception as e:
-                print(f"[aviso] al desconectar: {e}")
+        if self._retener:
+            print("[ATENCIÓN] La ventosa quedó PRENDIDA. Con el brazo quieto, sostener el disco por debajo y "
+                  "apagarla con probar_ventosa.py o DobotStudio.")
+        else:
+            for f in (lambda: self.ventosa(False), lambda: self._cmd("DisableRobot")):
+                try:
+                    f()
+                except Exception as e:
+                    print(f"[aviso] al desconectar: {e}")
         if not self.dry and self.r is not None:
             try:
                 self.r.Disconnect()
@@ -131,19 +135,18 @@ class Robot:
                 pass
 
     def emergencia(self):
-        """Ante un error: sube a Z segura y apaga la ventosa. Nunca lanza excepciones."""
-        print("[EMERGENCIA] subiendo a Z segura y apagando ventosa")
+        """Ante un error: sube a Z segura SIN soltar lo que tenga. Nunca lanza excepciones."""
+        print("[EMERGENCIA] subiendo a Z segura")
+        self._retener = self._vent_on
         try:
+            if not self.dry:
+                self.pose = None          # leer dónde está de verdad (el movimiento pudo quedar a medias)
             p = self._pose_actual()
             if p is not None:
                 self._cmd("SpeedFactor", cfg.SPEED_FINO)
                 self.mov_l(p[0], p[1], cfg.Z_SEGURA)
         except Exception as e:
             print(f"[EMERGENCIA] no pude subir: {e}")
-        try:
-            self.ventosa(False)
-        except Exception as e:
-            print(f"[EMERGENCIA] no pude apagar la ventosa: {e}")
 
     # -------------------------------------------------------------- lectura
     def obtener_pose(self):
@@ -162,23 +165,26 @@ class Robot:
     def alcanzable(self, x, y):
         return cfg.R_MIN <= math.hypot(x, y) <= cfg.R_MAX
 
-    def _pose_str(self, x, y, z, rz):
-        rx, ry, rz0 = cfg.ORIENTACION
-        return "pose={%.1f,%.1f,%.1f,%.1f,%.1f,%.1f}" % (x, y, z, rx, ry, rz0 + cfg.SIGNO_RZ * rz)
+    def _pose_str(self, x, y, z):
+        rx, ry, rz = cfg.ORIENTACION
+        return "pose={%.1f,%.1f,%.1f,%.1f,%.1f,%.1f}" % (x, y, z, rx, ry, rz)
 
-    def mov_l(self, x, y, z, rz=None):
-        rz = self.rz if rz is None else rz
-        zr = z + getattr(cfg, "Z_OFFSET_AIRE", 0.0)
-        self._cmd("MovL", self._pose_str(x, y, zr, rz))
-        self._esperar(xyz=(x, y, zr))
-        self.pose, self.rz, self.en_reposo = (x, y, z), rz, False
+    @staticmethod
+    def _z_real(z):
+        """--aire: sube los puntos bajos, sin pasar nunca de la altura segura."""
+        return min(z + getattr(cfg, "Z_OFFSET_AIRE", 0.0), max(z, cfg.Z_SEGURA))
 
-    def mov_j(self, x, y, z, rz=None):
-        rz = self.rz if rz is None else rz
-        zr = z + getattr(cfg, "Z_OFFSET_AIRE", 0.0)
-        self._cmd("MovJ", self._pose_str(x, y, zr, rz))
+    def _mover(self, comando, x, y, z):
+        zr = self._z_real(z)
+        self._cmd(comando, self._pose_str(x, y, zr))
         self._esperar(xyz=(x, y, zr))
-        self.pose, self.rz, self.en_reposo = (x, y, z), rz, False
+        self.pose, self.en_reposo = (x, y, z), False
+
+    def mov_l(self, x, y, z):
+        self._mover("MovL", x, y, z)
+
+    def mov_j(self, x, y, z):
+        self._mover("MovJ", x, y, z)
 
     def ir_a_reposo(self):
         """Posición de reposo (en ángulos), fuera del campo de la cámara. Antes sube a Z segura."""
@@ -191,15 +197,32 @@ class Robot:
         self._esperar(joints=cfg.REPOSO_JOINTS)
         self.pose, self.en_reposo = None, True   # la pose real se lee del robot cuando haga falta
 
-    def _transito(self, x, y, rz):
+    @staticmethod
+    def ruta(a, b):
+        """Puntos (x, y) para ir de a hasta b. Si la recta pasa a menos de R_MIN del eje de la base, la rodea."""
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        largo2 = dx * dx + dy * dy
+        t = 0.0 if largo2 == 0 else max(0.0, min(1.0, -(a[0] * dx + a[1] * dy) / largo2))
+        if math.hypot(a[0] + t * dx, a[1] + t * dy) >= cfg.R_MIN - 2:
+            return [(b[0], b[1])]
+        ra, rb = max(math.hypot(a[0], a[1]), cfg.R_MIN), max(math.hypot(b[0], b[1]), cfg.R_MIN)
+        ta = math.atan2(a[1], a[0])
+        giro = (math.atan2(b[1], b[0]) - ta + math.pi) % (2 * math.pi) - math.pi
+        n = max(1, math.ceil(abs(giro) / math.radians(20)))
+        pts = [((ra + (rb - ra) * i / n) * math.cos(ta + giro * i / n),
+                (ra + (rb - ra) * i / n) * math.sin(ta + giro * i / n)) for i in range(1, n)]
+        return pts + [(b[0], b[1])]
+
+    def _transito(self, x, y):
         """Sube vertical a Z segura (si hace falta) y se desplaza por arriba hasta sobre (x, y)."""
-        p = self._pose_actual()
-        if p is not None and p[2] < cfg.Z_SEGURA - 0.5:
+        p = None if self.en_reposo else self._pose_actual()
+        if p is None:                      # desde reposo (en alto): articular, una línea recta puede fallar
+            self.mov_j(x, y, cfg.Z_SEGURA)
+            return
+        if p[2] < cfg.Z_SEGURA - 0.5:
             self.mov_l(p[0], p[1], cfg.Z_SEGURA)
-        if p is None:
-            self.mov_j(x, y, cfg.Z_SEGURA, rz)   # desde reposo (todo en alto)
-        else:
-            self.mov_l(x, y, cfg.Z_SEGURA, rz)
+        for px, py in self.ruta(p[:2], (x, y)):
+            self.mov_l(px, py, cfg.Z_SEGURA)
 
     # -------------------------------------------------------------- ventosa
     def ventosa(self, on):
@@ -217,8 +240,7 @@ class Robot:
         if cfg.DI_VACIO is None:
             return None
         if self.dry:   # simulación: hay agarre desde que la ventosa encendida llega a la cara superior, y se mantiene
-            if self._vent_on and (self._agarre_sim or (self.pose is not None
-                                                       and self.pose[2] <= cfg.Z_MESA + cfg.SIM_ALTURA_CAJA + 0.1)):
+            if self._vent_on and (self._agarre_sim or self.pose is not None):
                 self._agarre_sim = True
                 return True
             return False
@@ -226,66 +248,49 @@ class Robot:
         return int(self._numeros(rsp, "DI")[0]) == cfg.VALOR_VACIO_OK
 
     # -------------------------------------------------------------- pick & place
-    def pick(self, x, y, rz):
+    def pick(self, x, y, altura):
         """
-        Agarra la caja que está en (x, y) SIN conocer su altura. Devuelve (ok, altura_mm):
-          - Con sensor de vacío (cfg.DI_VACIO): baja de a PASO_BUSQUEDA_MM con la ventosa encendida hasta que
-            el sensor confirma el agarre. Esa Z es la cara superior: altura = Z - Z_MESA.
-          - Sin sensor: baja hasta cfg.ALTURA_FIJA y devuelve ok=None (no se pudo verificar).
-        ok: True = agarró, False = no agarró, None = no verificable.
+        Agarra el disco de altura `altura` centrado en (x, y).
+        Devuelve True = agarró, False = no agarró, None = sin sensor (no se sabe).
         """
         if not self.alcanzable(x, y):
             raise RobotError(f"Punto fuera de alcance ({x:.0f}, {y:.0f})")
+        z = cfg.Z_MESA + altura + cfg.CONTACTO_EXTRA_MM
         self.ventosa(False)
-        self._transito(x, y, rz)
-        z_busq = cfg.Z_MESA + cfg.ALTURA_MAX_CAJA + cfg.CONTACTO_EXTRA_MM + 3.0   # justo sobre la caja más alta posible
-        self.mov_l(x, y, z_busq + cfg.Z_APROX_MM, rz)
+        self._transito(x, y)
+        self.mov_l(x, y, z + cfg.Z_APROX_MM)
         self._cmd("SpeedFactor", cfg.SPEED_FINO)
-
-        if cfg.DI_VACIO is None:                       # sin sensor: altura fija
-            altura = cfg.ALTURA_FIJA
-            z = cfg.Z_MESA + altura + cfg.CONTACTO_EXTRA_MM
-            self.mov_l(x, y, z, rz)
-            self.ventosa(True)
+        self.mov_l(x, y, z)
+        self.ventosa(True)
+        time.sleep(cfg.T_AGARRE)
+        ok = self.ventosa_ok()
+        bajada = 0.0
+        while ok is False and bajada < cfg.BUSQUEDA_MM:      # con sensor: buscar un poco más abajo
+            bajada += cfg.PASO_BUSQUEDA_MM
+            self.mov_l(x, y, z - bajada)
             time.sleep(cfg.T_AGARRE)
-            ok = None
-        else:                                          # con sensor: buscar el contacto bajando de a poco
-            self.ventosa(True)
-            z, z_min, ok, altura = z_busq, cfg.Z_MESA + cfg.ALTURA_MIN_CAJA, False, None
-            while z >= z_min:
-                self.mov_l(x, y, z, rz)
-                time.sleep(0.15)
-                if self.ventosa_ok():
-                    time.sleep(cfg.T_AGARRE)           # ¿se sostiene el vacío?
-                    if self.ventosa_ok():
-                        ok, altura = True, z - cfg.Z_MESA - cfg.CONTACTO_EXTRA_MM
-                        print(f"[PICK] contacto a Z={z:.1f} -> altura de la caja ≈ {altura:.1f} mm")
-                        break
-                z -= cfg.PASO_BUSQUEDA_MM
-            if not ok:
-                print(f"[PICK] sin contacto hasta Z={z_min:.0f}: no hay caja o el vacío no se hace")
-
-        self.mov_l(x, y, (z if ok is not False else z_busq) + cfg.Z_APROX_MM, rz)
+            ok = self.ventosa_ok()
+        self.mov_l(x, y, z + cfg.Z_APROX_MM)
         self._cmd("SpeedFactor", cfg.SPEED_FACTOR)
-        self.mov_l(x, y, cfg.Z_SEGURA, rz)
-        if ok and self.ventosa_ok() is False:          # ¿se soltó al subir?
+        self.mov_l(x, y, cfg.Z_SEGURA)
+        if ok and self.ventosa_ok() is False:                # ¿se soltó al subir?
             ok = False
         if ok is False:
             self.ventosa(False)
-        return ok, altura
+        return ok
 
-    def place(self, x, y, altura_pila, altura_caja):
-        """Apoya la caja (altura_caja mm) sobre una pila de altura_pila mm. Gira a rz=0 (alinea la pila)."""
-        zr = cfg.Z_MESA + altura_pila + altura_caja + cfg.MARGEN_SOLTAR_MM
-        self._transito(x, y, 0.0)
-        self.mov_l(x, y, zr + cfg.Z_APROX_MM, 0.0)
+    def place(self, x, y, altura_pila, altura):
+        """Apoya el disco (altura mm) sobre una pila de altura_pila mm."""
+        z = cfg.Z_MESA + altura_pila + altura + cfg.MARGEN_SOLTAR_MM
+        self._transito(x, y)
+        self.mov_l(x, y, z + cfg.Z_APROX_MM)
         self._cmd("SpeedFactor", cfg.SPEED_FINO)
-        self.mov_l(x, y, zr, 0.0)
+        self.mov_l(x, y, z)
         self.ventosa(False)
         time.sleep(cfg.T_SOLTAR)
-        self.mov_l(x, y, zr + cfg.Z_APROX_MM, 0.0)
+        self.mov_l(x, y, z + cfg.Z_APROX_MM)
         self._cmd("SpeedFactor", cfg.SPEED_FACTOR)
-        self.mov_l(x, y, cfg.Z_SEGURA, 0.0)
+        self.mov_l(x, y, cfg.Z_SEGURA)
 
 
 if __name__ == "__main__":

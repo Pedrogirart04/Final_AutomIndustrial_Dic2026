@@ -1,11 +1,12 @@
 """
-Visión con cámara FIJA: foto -> bloques en mm del sistema del robot, usando una homografía
-píxel -> (x, y) robot calculada una sola vez (calibrar_homografia.py).
+Visión: foto -> discos en mm del sistema del robot.
 
-La homografía se calibra con bloques puestos sobre la alfombra, así que ya incluye el efecto de
-la altura de la cara superior (paralaje). Por eso solo vale para bloques apoyados sobre la mesa.
-Si el soporte de la cámara se mueve o cambia la resolución, hay que recalibrar.
+1) Detecta las 4 esquinas de la tabla de corte en CADA foto (la cámara puede moverse).
+2) Con ellas: píxel -> mm de la grilla, y posición de la cámara (para corregir la altura de los discos).
+3) grilla -> robot con la calibración de calibrar_tabla.py (vale mientras la tabla no se mueva).
+La foto debe tener la base del robot arriba (cámara girada menos de ~30° respecto de la tabla).
 """
+import json
 import math
 import os
 
@@ -19,177 +20,249 @@ class VisionError(Exception):
     pass
 
 
-# ------------------------------------------------------------------ Homografía
-def calcular_homografia(pares):
-    """
-    pares: lista de ((u, v), (x, y)) con el centro de la mancha del bloque en píxeles y la posición
-    del centro del bloque en mm del robot. Devuelve (H, residuos_ajuste, residuos_leave_one_out) en mm.
-    """
-    if len(pares) < 4:
-        raise VisionError("Se necesitan al menos 4 puntos de calibración (ideal 6 o más).")
-    src = np.array([p[0] for p in pares], np.float64)
-    dst = np.array([p[1] for p in pares], np.float64)
-
-    def ajustar(s, d):
-        H, _ = cv2.findHomography(s, d, 0)
-        if H is None:
-            raise VisionError("No se pudo calcular la homografía (¿puntos alineados?).")
-        return H
-
-    def aplicar(H, s):
-        return cv2.perspectiveTransform(s.reshape(-1, 1, 2), H).reshape(-1, 2)
-
-    H = ajustar(src, dst)
-    res = np.linalg.norm(aplicar(H, src) - dst, axis=1)
-    loo = None
-    if len(pares) >= 5:     # con 4 puntos el ajuste es exacto y no dice nada: se valida dejando uno afuera
-        loo = []
-        for i in range(len(pares)):
-            m = np.arange(len(pares)) != i
-            Hi = ajustar(src[m], dst[m])
-            loo.append(float(np.linalg.norm(aplicar(Hi, src[i:i + 1])[0] - dst[i])))
-    return H, res, loo
+# ------------------------------------------------------------------ Calibración grilla -> robot
+def ajustar_afin(grilla_mm, robot_mm):
+    """Mínimos cuadrados. Devuelve (A de 2x3, errores por punto en mm, escalas)."""
+    g = np.array(grilla_mm, float)
+    r = np.array(robot_mm, float)
+    if len(g) < 3:
+        raise VisionError("Se necesitan al menos 3 puntos (ideal 4).")
+    M = np.c_[g, np.ones(len(g))]
+    if np.linalg.matrix_rank(M) < 3:
+        raise VisionError("Los puntos están alineados.")
+    A = np.linalg.lstsq(M, r, rcond=None)[0].T
+    return A, np.linalg.norm(M @ A.T - r, axis=1), np.linalg.svd(A[:, :2])[1]
 
 
-def guardar_homografia(H, size, residuo_max, n, hull_px=None):
-    """hull_px: casco convexo (en píxeles) de los puntos de calibración: define la zona donde la calibración vale."""
-    hull = np.zeros((0, 2)) if hull_px is None else np.array(hull_px, np.float64).reshape(-1, 2)
-    np.savez(cfg.HOMOGRAFIA_ARCHIVO, H=H, size=np.array(size), residuo_max=residuo_max, n=n, hull=hull)
+def grilla_a_robot(A, p):
+    return np.array(A) @ np.array([p[0], p[1], 1.0])
 
 
-def cargar_homografia(shape, archivo=None):
-    archivo = archivo or cfg.HOMOGRAFIA_ARCHIVO
+def cargar_calibracion(archivo=None):
+    archivo = archivo or cfg.CALIB_ARCHIVO
     if not os.path.exists(archivo):
-        raise VisionError(f"No existe {archivo}. Hay que correr calibrar_homografia.py primero.")
-    d = np.load(archivo)
-    w, h = (int(v) for v in d["size"])
-    if (w, h) != (shape[1], shape[0]):
-        raise VisionError(f"La foto es {shape[1]}x{shape[0]} y la calibración {w}x{h}. "
-                          "Usar la misma resolución (cfg.RESOLUCION) o recalibrar.")
-    hull = d["hull"] if "hull" in d.files and len(d["hull"]) >= 3 else None
-    if hull is not None:     # se agranda un poco alrededor de su centro: tolera cajas apenas fuera del último punto
-        c = hull.mean(0)
-        hull = (c + (hull - c) * cfg.HULL_EXPANSION).astype(np.float32)
-    return dict(H=d["H"].astype(np.float64), residuo_max=float(d["residuo_max"]), n=int(d["n"]), hull=hull)
+        raise VisionError(f"No existe {archivo}. Correr calibrar_tabla.py primero.")
+    with open(archivo) as f:
+        d = json.load(f)
+    d["A"] = np.array(d["A"])
+    return d
 
 
-def px_a_robot(H, pts):
-    """Puntos (u, v) en píxeles -> array Nx2 de (x, y) en mm del robot."""
-    p = np.array(pts, np.float64).reshape(-1, 1, 2)
-    return cv2.perspectiveTransform(p, H).reshape(-1, 2)
-
-
-# ------------------------------------------------------------------ Segmentación
-def _roi_mask(shape):
-    m = np.zeros(shape[:2], np.uint8)
-    cv2.fillPoly(m, [np.array(cfg.ROI_PX, np.int32)], 255)
-    return m
-
-
-def mascara_bloques(img):
-    """Todo lo que NO es alfombra dentro de la zona de trabajo (sin las líneas finas de la cuadrícula)."""
+# ------------------------------------------------------------------ Tabla
+def esquinas_tabla(img):
+    """Esquinas exteriores de la tabla en píxeles: arriba-izq, arriba-der, abajo-der, abajo-izq."""
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-    alfombra = cv2.inRange(hsv, np.array(cfg.ALFOMBRA_HSV[0], np.uint8), np.array(cfg.ALFOMBRA_HSV[1], np.uint8))
-    m = cv2.bitwise_and(cv2.bitwise_not(alfombra), _roi_mask(img.shape))
+    m = cv2.inRange(hsv, np.array(cfg.TABLA_HSV[0]), np.array(cfg.TABLA_HSV[1]))
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+    cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cnts or cv2.contourArea(max(cnts, key=cv2.contourArea)) < 0.15 * m.size:
+        raise VisionError("No encuentro la tabla de corte en la foto.")
+    p = max(cnts, key=cv2.contourArea).reshape(-1, 2).astype(float)
+    s, d = p[:, 0] + p[:, 1], p[:, 0] - p[:, 1]
+    q = [p[s.argmin()], p[d.argmax()], p[s.argmax()], p[d.argmin()]]      # aproximadas
+
+    lineas = []
+    for i in range(4):                       # una recta por lado, descartando lo que tape el borde
+        a, b = q[i], q[(i + 1) % 4]
+        u = (b - a) / np.linalg.norm(b - a)
+        t = (p - a) @ u / np.linalg.norm(b - a)
+        dist = np.abs((p - a) @ np.array([-u[1], u[0]]))
+        lado = p[(t > 0.08) & (t < 0.92) & (dist < 30)].astype(np.float32)
+        if len(lado) < 50:
+            raise VisionError("No se ve bien un borde de la tabla (¿tapado o fuera de la foto?).")
+        rng, mejor = np.random.default_rng(0), None          # RANSAC: la recta con más puntos
+        for i1, i2 in rng.integers(0, len(lado), (300, 2)):
+            v = lado[i2] - lado[i1]
+            if np.linalg.norm(v) < 100:
+                continue
+            v = v / np.linalg.norm(v)
+            dentro = np.abs((lado - lado[i1]) @ np.array([-v[1], v[0]])) < 2.5
+            if mejor is None or dentro.sum() > mejor.sum():
+                mejor = dentro
+        if mejor is None:
+            raise VisionError("No se pudo ajustar un borde de la tabla.")
+        vx, vy, x0, y0 = cv2.fitLine(lado[mejor], cv2.DIST_L2, 0, 0.01, 0.01).ravel()
+        lineas.append((np.array([x0, y0], float), np.array([vx, vy], float)))
+
+    def cruce(l1, l2):
+        (p1, v1), (p2, v2) = l1, l2
+        t = np.linalg.solve(np.c_[v1, -v2], p2 - p1)[0]
+        return p1 + t * v1
+
+    return np.array([cruce(lineas[i - 1], lineas[i]) for i in range(4)], np.float32)
+
+
+def matriz_camara(shape):
+    f = cfg.F_PX * shape[1] / 1920
+    return np.array([[f, 0, shape[1] / 2], [0, f, shape[0] / 2], [0, 0, 1]], float)
+
+
+def ver_tabla(img):
+    """Devuelve dict con H (píxel -> grilla mm), nadir (mm de grilla bajo la cámara) y altura de la cámara."""
+    px = esquinas_tabla(img)
+    marco = np.array(cfg.MARCO_MM, np.float32)
+    H = cv2.getPerspectiveTransform(px, marco)
+    obj = np.c_[marco, np.zeros(4)].astype(float)
+    K = matriz_camara(img.shape)
+    ok, rvec, tvec = cv2.solvePnP(obj, px.astype(float), K, None, flags=cv2.SOLVEPNP_ITERATIVE)
+    err = np.linalg.norm(cv2.projectPoints(obj, rvec, tvec, K, None)[0].reshape(-1, 2) - px, axis=1).max()
+    if not ok or err > 8:
+        raise VisionError(f"Las esquinas detectadas no corresponden a la tabla (error {err:.0f} px).")
+    C = -cv2.Rodrigues(rvec)[0].T @ tvec.ravel()
+    return dict(H=H, nadir=C[:2], altura_cam=float(abs(C[2])), esquinas=px, error_px=float(err))
+
+
+def _transformar(M, pts):
+    return cv2.perspectiveTransform(np.array(pts, np.float64).reshape(-1, 1, 2), M).reshape(-1, 2)
+
+
+def poligono_grilla(tabla, margen=3.0):
+    w, h = cfg.GRILLA_MM
+    g = [(-margen, -margen), (w + margen, -margen), (w + margen, h + margen), (-margen, h + margen)]
+    return _transformar(np.linalg.inv(tabla["H"]), g).astype(np.int32)
+
+
+# ------------------------------------------------------------------ Discos y obstáculos
+def detectar_objetos(img, tabla, A, pila=None):
+    """
+    Devuelve (discos, obstaculos). `pila` = centro de la torre en mm de grilla cuando ya está empezada:
+    lo que se vea ahí es la torre (no es disco a levantar ni obstáculo).
+    """
+    roi = np.zeros(img.shape[:2], np.uint8)
+    cv2.fillPoly(roi, [poligono_grilla(tabla)], 255)
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    fondo = cv2.inRange(hsv, np.array(cfg.ALFOMBRA_HSV[0]), np.array(cfg.ALFOMBRA_HSV[1]))
+    m = cv2.bitwise_and(cv2.bitwise_not(fondo), roi)
     ap = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (cfg.APERTURA_PX, cfg.APERTURA_PX))
     m = cv2.morphologyEx(m, cv2.MORPH_OPEN, ap)
     m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
-    return m
+    roi_int = cv2.erode(roi, np.ones((5, 5), np.uint8))
+    color = None
+    if cfg.DISCO_HSV:
+        color = cv2.inRange(hsv, np.array(cfg.DISCO_HSV[0]), np.array(cfg.DISCO_HSV[1]))
 
-
-def _manchas(img):
-    """Contornos (con área suficiente) de la máscara. Cada uno: (contorno, centroide_px)."""
-    cnts, _ = cv2.findContours(mascara_bloques(img), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    out = []
-    for c in cnts:
-        if cv2.contourArea(c) < cfg.MIN_AREA_PX:
+    Hc, nadir = tabla["altura_cam"], tabla["nadir"]
+    discos, obstaculos = [], []
+    for cnt in cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        if cv2.contourArea(cnt) < cfg.MIN_AREA_PX:
             continue
-        M = cv2.moments(c)
-        out.append((c, (M["m10"] / M["m00"], M["m01"] / M["m00"])))
-    return out
+        M = cv2.moments(cnt)
+        centro_px = (M["m10"] / M["m00"], M["m01"] / M["m00"])
+        t = _transformar(tabla["H"], cnt.reshape(-1, 2)).astype(np.float32)   # contorno en mm de la mesa
+        corto, largo = sorted(cv2.minAreaRect(t)[1])
+        area = cv2.contourArea(t)
+        convexo = area / max(cv2.contourArea(cv2.convexHull(t)), 1.0)
+        lleno = area / max(corto * largo, 1.0)          # disco ≈ 0.79-0.85, rectángulo ≈ 1
 
-
-def centro_unico(img):
-    """Para calibrar: la foto debe tener UN solo bloque. Devuelve su centroide en píxeles (el mismo que se usa luego)."""
-    m = _manchas(img)
-    if len(m) != 1:
-        raise VisionError(f"Veo {len(m)} manchas en la zona de trabajo y necesito exactamente 1 bloque. "
-                          "Revisar que no haya otros objetos ni manos, y el rango de color.")
-    return m[0][1]
-
-
-# ------------------------------------------------------------------ Bloques
-def _reducir_angulo(a, cuadrado):
-    return (a + 45) % 90 - 45 if cuadrado else (a + 90) % 180 - 90
-
-
-def detectar_bloques(img, H, hull=None):
-    """Cada mancha dentro de la zona de trabajo es una figura candidata; se levanta por su centroide."""
-    roi_int = cv2.erode(_roi_mask(img.shape), np.ones((5, 5), np.uint8))
-    bloques = []
-    for cnt, (cu, cv_) in _manchas(img):
-        rect = cv2.minAreaRect(cnt)
-        box = cv2.boxPoints(rect)                           # 4x2 en píxeles
-        solidez = cv2.contourArea(cnt) / max(rect[1][0] * rect[1][1], 1.0)
-
-        boxr = px_a_robot(H, box)
-        l1, l2 = np.linalg.norm(boxr[1] - boxr[0]), np.linalg.norm(boxr[2] - boxr[1])
-        lado_c, lado_l = sorted((l1, l2))
-        area_mm2 = float(cv2.contourArea(px_a_robot(H, cnt.reshape(-1, 2)).astype(np.float32)))
-        cuadrado = lado_l / max(lado_c, 1e-6) < 1.15
-        # ángulo en el sistema del robot: dirección del lado largo (cualquiera si es casi cuadrado)
-        v = (boxr[1] - boxr[0]) if (cuadrado or l1 >= l2) else (boxr[2] - boxr[1])
-        ang = _reducir_angulo(math.degrees(math.atan2(v[1], v[0])), cuadrado)
-        xr, yr = px_a_robot(H, [(cu, cv_)])[0]
+        # el ancho de la mancha es el diámetro visto "agrandado" por estar más cerca de la cámara
+        diam = min(cfg.DISCOS, key=lambda d: abs(corto - d * Hc / (Hc - cfg.DISCOS[d])))
+        altura = cfg.DISCOS[diam]
+        # la mancha incluye tapa y costado: su centro corresponde a la media altura
+        p = nadir + (_transformar(tabla["H"], [centro_px])[0] - nadir) * (Hc - altura / 2) / Hc
+        if pila is not None and float(np.linalg.norm(p - pila)) < cfg.PILA_RADIO_MM:
+            continue
 
         blob = np.zeros(img.shape[:2], np.uint8)
         cv2.drawContours(blob, [cnt], -1, 255, -1)
         motivo = ""
         if (blob > 0)[roi_int == 0].any():
-            motivo = "toca el borde de la zona de trabajo (puede estar cortada)"
-        elif hull is not None and cv2.pointPolygonTest(hull.reshape(-1, 1, 2), (float(cu), float(cv_)), False) < 0:
-            motivo = "fuera de la zona calibrada (la posición puede tener error grande: agregar puntos de calibración ahí)"
-        elif lado_c < cfg.LADO_MIN_MM:
-            motivo = f"muy chica ({lado_c:.0f}x{lado_l:.0f} mm): ruido o marca"
-        elif lado_l > cfg.LADO_MAX_MM or area_mm2 > cfg.AREA_MAX_MM2:
-            motivo = (f"muy grande ({lado_c:.0f}x{lado_l:.0f} mm, {area_mm2:.0f} mm2): "
-                      "cajas pegadas u objeto ajeno")
-        elif solidez < cfg.SOLIDEZ_MIN:
-            motivo = f"forma irregular (solidez {solidez:.2f})"
+            motivo = "sale de la grilla"
+        elif color is not None and float((color[blob > 0] > 0).mean()) < cfg.FRACCION_COLOR:
+            motivo = "no es del color de los discos"
+        elif abs(corto - diam * Hc / (Hc - altura)) > cfg.TOL_DIAM_MM:
+            motivo = f"tamaño que no coincide con ningún disco (ancho {corto:.0f} mm)"
+        elif largo / max(corto, 1.0) > 1.35 or convexo < 0.93 or not 0.70 <= lleno <= 0.90:
+            motivo = "forma que no es de disco (¿dos pegados, una mano, otro objeto?)"
 
-        bloques.append(dict(
-            x_r=float(xr), y_r=float(yr), ang_r=float(ang),
-            confiable=(motivo == ""), motivo=motivo,
-            en_pila=math.hypot(xr - cfg.PILA_XY[0], yr - cfg.PILA_XY[1]) < cfg.PILA_RADIO,
-            px=(int(cu), int(cv_)), cnt=cnt, tam_mm=(float(l1), float(l2)), area_mm2=area_mm2))
-    return bloques
+        comun = dict(cnt=cnt, px=(int(centro_px[0]), int(centro_px[1])), motivo=motivo)
+        if motivo:          # no es un disco: obstáculo. Se usa la huella vista (incluye los costados: de más)
+            q = _transformar(tabla["H"], [centro_px])[0]
+            obstaculos.append(dict(cnt_mm=t, grilla_cm=(float(q[0]) / 10, float(q[1]) / 10), **comun))
+        else:
+            x, y = grilla_a_robot(A, p)
+            discos.append(dict(x_r=float(x), y_r=float(y), diam=diam, altura=altura, ancho=float(corto),
+                               p=p, grilla_cm=(float(p[0]) / 10, float(p[1]) / 10), confiable=True, **comun))
 
-
-def candidatos(bloques):
-    """Figuras que se pueden pickear: confiables y fuera de la pila, en el orden de cfg.ORDEN_PICK."""
-    c = [b for b in bloques if b["confiable"] and not b["en_pila"]]
-    if cfg.ORDEN_PICK == "grande":
-        return sorted(c, key=lambda b: -b["area_mm2"])
-    return sorted(c, key=lambda b: math.hypot(b["x_r"], b["y_r"]))
+    for d in discos:        # discos demasiado pegados a un obstáculo: no se levantan
+        if any(distancia(o, d["p"]) < d["diam"] / 2 + cfg.DIST_OBSTACULO_MM for o in obstaculos):
+            d["confiable"], d["motivo"] = False, "pegado a un obstáculo"
+    return discos, obstaculos
 
 
-def procesar(img, archivo_homografia=None):
-    info = cargar_homografia(img.shape, archivo_homografia)
-    if info["residuo_max"] > cfg.RESIDUO_HOMOGRAFIA_MAX_MM:
-        print(f"[AVISO] La calibración guardada tiene error máx. {info['residuo_max']:.1f} mm "
-              f"(> {cfg.RESIDUO_HOMOGRAFIA_MAX_MM}). Conviene recalibrar.")
-    return info, detectar_bloques(img, info["H"], info["hull"])
+def distancia(obstaculo, p):
+    """mm desde el punto p (grilla) hasta el borde del obstáculo (0 si está adentro)."""
+    return max(0.0, -cv2.pointPolygonTest(obstaculo["cnt_mm"], (float(p[0]), float(p[1])), True))
 
 
-def anotar(img, bloques, ruta):
+def candidatos(discos):
+    """Discos que se pueden levantar: primero los más grandes (van abajo), a igual tamaño el más cercano."""
+    c = [d for d in discos if d["confiable"]]
+    return sorted(c, key=lambda d: (-d["diam"], math.hypot(d["x_r"], d["y_r"])))
+
+
+# ------------------------------------------------------------------ Lugar de la torre
+def estorbo(lugar, base, discos, obstaculos):
+    """Por qué no se puede armar la torre en `lugar` (mm de grilla). "" = está libre."""
+    radio = base["diam"] / 2
+    for d in discos:
+        if d is not base and np.linalg.norm(d["p"] - lugar) < radio + d["diam"] / 2 + cfg.PILA_HOLGURA_MM:
+            return f"hay un disco Ø{d['diam']:.0f}"
+    if any(distancia(o, lugar) < radio + cfg.DIST_OBSTACULO_MM for o in obstaculos):
+        return "hay un obstáculo"
+    return ""
+
+
+def elegir_pila(base, discos, obstaculos, A):
+    """Primer lugar de cfg.PILA_LUGARES_CM libre y alcanzable. Devuelve (nº, mm grilla, (x, y) robot)."""
+    motivos = []
+    for i, c in enumerate(cfg.PILA_LUGARES_CM):
+        lugar = np.array(c) * 10
+        xy = grilla_a_robot(A, lugar)
+        r = math.hypot(*xy)
+        m = estorbo(lugar, base, discos, obstaculos)
+        if not cfg.R_MIN <= r <= cfg.R_MAX:
+            m = f"fuera de alcance (r={r:.0f} mm)"
+        if not m:
+            return i, lugar, (float(xy[0]), float(xy[1]))
+        motivos.append(f"T{i + 1}: {m}")
+    raise VisionError("No hay lugar libre para la torre. " + "; ".join(motivos))
+
+
+def procesar(img, calib, pila=None):
+    tabla = ver_tabla(img)
+    discos, obstaculos = detectar_objetos(img, tabla, calib["A"], pila)
+    return tabla, discos, obstaculos
+
+
+def describir(discos, obstaculos):
+    lineas = []
+    for n, d in enumerate(discos):
+        lineas.append(f"   disco {n}: Ø{d['diam']:.0f} (ancho visto {d['ancho']:.0f})  col {d['grilla_cm'][0]:.1f} "
+                      f"fila {d['grilla_cm'][1]:.1f}  robot=({d['x_r']:.1f}, {d['y_r']:.1f}) "
+                      f"r={math.hypot(d['x_r'], d['y_r']):.0f} -> " + ("ok" if d["confiable"] else "NO: " + d["motivo"]))
+    for n, o in enumerate(obstaculos):
+        lineas.append(f"   obstáculo {n}: col {o['grilla_cm'][0]:.1f} fila {o['grilla_cm'][1]:.1f} ({o['motivo']})")
+    return "\n".join(lineas)
+
+
+def anotar(img, tabla, discos, obstaculos, ruta, elegido=None):
     out = img.copy()
-    cv2.polylines(out, [np.array(cfg.ROI_PX, np.int32)], True, (255, 200, 0), 2)
-    for n, b in enumerate(bloques):
-        col = (0, 200, 255) if b["en_pila"] else ((0, 255, 0) if b["confiable"] else (0, 0, 255))
-        cv2.drawContours(out, [b["cnt"]], -1, col, 3)
-        cv2.circle(out, b["px"], 6, col, -1)
-        txt = f"{n}: ({b['x_r']:.0f},{b['y_r']:.0f}) {b['ang_r']:.0f}deg"
-        if b["en_pila"]:
-            txt += " PILA"
-        cv2.putText(out, txt, (b["px"][0] - 70, b["px"][1] - 14), cv2.FONT_HERSHEY_SIMPLEX, 0.8, col, 2)
+    cv2.polylines(out, [tabla["esquinas"].astype(np.int32)], True, (0, 255, 255), 2)
+    cv2.polylines(out, [poligono_grilla(tabla, 0)], True, (255, 200, 0), 2)
+    ang = np.linspace(0, 2 * math.pi, 90)
+    for i, c in enumerate(cfg.PILA_LUGARES_CM):
+        aro = np.c_[c[0] * 10 + 60 * np.cos(ang), c[1] * 10 + 60 * np.sin(ang)]
+        q = _transformar(np.linalg.inv(tabla["H"]), aro).astype(np.int32)
+        cv2.polylines(out, [q], True, (255, 255, 255), 4 if i == elegido else 1)
+        cv2.putText(out, f"T{i + 1}", tuple(map(int, q.mean(0) - (20, -45))), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
+                    (255, 255, 255), 2)
+    for n, d in enumerate(discos):
+        col = (0, 255, 0) if d["confiable"] else (0, 165, 255)
+        cv2.drawContours(out, [d["cnt"]], -1, col, 3)
+        cv2.circle(out, d["px"], 6, col, -1)
+        cv2.putText(out, f"{n}: D{d['diam']:.0f}", (d["px"][0] - 50, d["px"][1] - 14),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, col, 2)
+    for o in obstaculos:
+        cv2.drawContours(out, [o["cnt"]], -1, (0, 0, 255), 3)
+        cv2.putText(out, "OBSTACULO", (o["px"][0] - 70, o["px"][1]), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
     cv2.imwrite(ruta, out)

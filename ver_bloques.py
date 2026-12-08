@@ -1,11 +1,11 @@
 """
-Muestra qué ve la cámara: cada caja detectada y su posición (x, y) en mm del sistema del ROBOT.
-NO mueve el robot ni usa la ventosa. Sirve para verificar la calibración.
+Muestra qué ve la cámara: cada disco, su posición y diámetro. NO mueve el robot.
 
-  python ver_bloques.py            # saca una foto con la cámara
-  python ver_bloques.py foto.jpg   # usa una foto guardada
+  python ver_bloques.py                      # saca una foto
+  python ver_bloques.py foto.jpg             # usa una foto guardada
+  python ver_bloques.py foto.jpg tabla_robot_sim.json
 
-Guarda la foto anotada en la carpeta salidas/ (verde = ok, rojo = dudosa).
+Guarda la foto anotada en salidas/ (amarillo = borde detectado de la tabla, verde = disco, naranja = disco que no se levanta, rojo = obstáculo).
 """
 import math
 import os
@@ -26,15 +26,21 @@ def main():
     else:
         from camara import capturar
         img = capturar()
+    calib = vision.cargar_calibracion(sys.argv[2] if len(sys.argv) > 2 else None)
+    tabla, discos, obstaculos = vision.procesar(img, calib)
+    print(f"Cámara a ~{tabla['altura_cam']:.0f} mm de la mesa. Discos: {len(discos)}  obstáculos: {len(obstaculos)}")
+    print(vision.describir(discos, obstaculos))
+    elegido = None
+    cand = [d for d in vision.candidatos(discos) if cfg.R_MIN <= math.hypot(d["x_r"], d["y_r"]) <= cfg.R_MAX]
+    if cand:
+        try:
+            elegido = vision.elegir_pila(cand[0], discos, obstaculos, calib["A"])[0]
+            print(f"La torre iría en T{elegido + 1} (col/fila {cfg.PILA_LUGARES_CM[elegido]})")
+        except vision.VisionError as e:
+            print(f"[AVISO] {e}")
     os.makedirs(cfg.CARPETA_SALIDA, exist_ok=True)
-    info, bloques = vision.procesar(img)
     ruta = os.path.join(cfg.CARPETA_SALIDA, time.strftime("%H%M%S") + "_ver.jpg")
-    vision.anotar(img, bloques, ruta)
-    print(f"Calibración de {info['n']} puntos. Cajas detectadas: {len(bloques)}")
-    for n, b in enumerate(bloques):
-        estado = "ok" if b["confiable"] else "DUDOSA: " + b["motivo"]
-        print(f"  caja {n}: x={b['x_r']:.1f}  y={b['y_r']:.1f}  (radio {math.hypot(b['x_r'], b['y_r']):.0f} mm)  "
-              f"ángulo={b['ang_r']:.0f}°  tamaño≈{b['tam_mm'][0]:.0f}x{b['tam_mm'][1]:.0f} mm  -> {estado}")
+    vision.anotar(img, tabla, discos, obstaculos, ruta, elegido)
     print(f"Foto anotada: {ruta}")
 
 
